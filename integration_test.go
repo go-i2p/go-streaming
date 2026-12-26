@@ -457,6 +457,7 @@ func TestEndToEnd_CloseHandshake(t *testing.T) {
 
 	conn := &StreamConn{
 		session:    RequireI2CPSession(t),
+		dest:       RequireI2CPSession(t).Destination(),
 		localPort:  12345,
 		remotePort: 8080,
 		sendSeq:    1000,
