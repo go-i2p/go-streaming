@@ -221,6 +221,9 @@ type StreamConn struct {
 	closeReceived bool   // The peer sent a CLOSE
 	closeSeq      uint32 // Its sequence number, everything before it must be read first
 
+	lingering   bool        // Closed by us, but the peer doesn't have everything yet
+	lingerTimer *time.Timer // Gives up on a peer that never answers
+
 	// Port numbers for multiplexing (future feature)
 	localPort  uint16
 	remotePort uint16
@@ -364,6 +367,10 @@ const (
 	// synResendDelay is how long to wait for a SYN-ACK before the SYN is sent
 	// again. It doubles each time.
 	synResendDelay = 3 * time.Second
+
+	// lingerTimeout is how long a closed connection is kept for a peer that
+	// doesn't have everything we sent. Java I2P waits this long too.
+	lingerTimeout = 5 * time.Minute
 
 	// DefaultHandshakeTimeout is the timeout for waiting for SYN-ACK response.
 	DefaultHandshakeTimeout = 30 * time.Second
@@ -2033,6 +2040,7 @@ func (s *StreamConn) retransmitTimer() {
 				// Fatal error (max retries exceeded) - close connection
 				log.WithError(err).Error("retransmission failed, closing connection")
 				s.Close()
+				s.abort()
 				return
 			}
 		}
@@ -2234,7 +2242,12 @@ func (s *StreamConn) processPacket(pkt *Packet) error {
 
 	s.lastActivity = time.Now()
 	s.logProcessingPacket(pkt)
-	return s.dispatchPacketByFlags(pkt)
+	err := s.dispatchPacketByFlags(pkt)
+	if s.lingering && len(s.sentPackets) == 0 {
+		s.setState(StateClosed)
+		s.cleanupConnectionLocked()
+	}
+	return err
 }
 
 // logProcessingPacket logs debug information about the packet being processed.
@@ -2387,20 +2400,25 @@ func (s *StreamConn) handleCloseLocked(pkt *Packet) error {
 // everything it sent before that has arrived.
 // Must be called with s.mu held.
 func (s *StreamConn) finishCloseLocked() {
-	if !s.closeReceived || s.closed || !seqLessThan(s.closeSeq, s.recvSeq) {
+	if !s.closeReceived || s.cleanupDone || !seqLessThan(s.closeSeq, s.recvSeq) {
 		return
 	}
 
 	switch s.state {
 	case StateEstablished, StateSynRcvd:
 		// Peer initiated close - send CLOSE response
-		if err := s.sendCloseLocked(); err != nil {
-			log.WithError(err).Warn("failed to send CLOSE response")
+		missing := len(s.sentPackets) > 0
+		if s.sendCloseIfEstablished() && missing {
+			s.lingerLocked()
+			return
 		}
 		s.setState(StateClosed)
 		s.cleanupConnectionLocked()
 
 	case StateClosing:
+		if s.lingering && len(s.sentPackets) > 0 {
+			return
+		}
 		// Peer responded to our close
 		s.setState(StateClosed)
 		s.cleanupConnectionLocked()
@@ -3312,9 +3330,9 @@ func (s *StreamConn) sendPacketLocked(pkt *Packet) error {
 }
 
 // trackPacketForRetransmission stores data packets for potential retransmission on NACK.
-// Only tracks packets with payload (data packets), not control packets.
+// Only tracks packets the peer acknowledges: data packets and the CLOSE.
 func (s *StreamConn) trackPacketForRetransmission(pkt *Packet, data []byte) {
-	if len(pkt.Payload) == 0 {
+	if len(pkt.Payload) == 0 && pkt.Flags&FlagCLOSE == 0 {
 		return
 	}
 	if s.sentPackets == nil {
@@ -3403,11 +3421,9 @@ func (s *StreamConn) getNegotiatedMTULocked() uint16 {
 //  2. The connection state transitions to StateClosing
 //  3. Local resources are cleaned up immediately (TCB saved to cache)
 //
-// Note: This implementation does not wait for the peer's CLOSE acknowledgment
-// before returning. This is intentional for simplicity, but means:
-//   - Data in flight may not be delivered
-//   - Use SetWriteDeadline before Close() if delivery is critical
-//   - Consider sending all data and waiting for ACKs before closing
+// Close does not wait for the peer. The connection is kept in the background
+// until the peer has all data, or for lingerTimeout. Closing the StreamManager
+// drops what is left.
 //
 // Java I2P reference: ConnectionPacketHandler.java "this is fine, half-close"
 // indicates that half-close was a "major bug before 0.9.9" where packets were
@@ -3422,23 +3438,49 @@ func (s *StreamConn) Close() error {
 
 	log.Info("closing connection")
 
-	s.sendCloseIfEstablished()
-	s.cleanupConnectionLocked()
-
+	if s.sendCloseIfEstablished() {
+		s.lingerLocked()
+	} else {
+		s.cleanupConnectionLocked()
+	}
 	return nil
 }
 
-// sendCloseIfEstablished sends a CLOSE packet if the connection is established.
+// lingerLocked ends the use of the connection by the application, but keeps
+// resending what the peer is missing until it has everything.
 // Must be called with s.mu held.
-func (s *StreamConn) sendCloseIfEstablished() {
+func (s *StreamConn) lingerLocked() {
+	s.lingering = true
+	s.closed = true
+	s.stopPersistTimerLocked()
+	s.wakeBlockedGoroutines()
+	s.lingerTimer = time.AfterFunc(lingerTimeout, s.abort)
+}
+
+// abort drops the connection, even if the peer is still missing data.
+func (s *StreamConn) abort() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.cleanupDone {
+		s.setState(StateClosed)
+		s.cleanupConnectionLocked()
+	}
+}
+
+// sendCloseIfEstablished sends a CLOSE packet if the connection is established,
+// and reports whether it was sent.
+// Must be called with s.mu held.
+func (s *StreamConn) sendCloseIfEstablished() bool {
 	if s.state != StateEstablished && s.state != StateSynRcvd {
-		return
+		return false
 	}
 
-	if err := s.sendCloseLocked(); err != nil {
+	err := s.sendCloseLocked()
+	if err != nil {
 		log.WithError(err).Warn("failed to send CLOSE packet")
 	}
 	s.setState(StateClosing)
+	return err == nil
 }
 
 // cleanupConnectionLocked performs connection cleanup: unregisters from manager,
@@ -3471,6 +3513,9 @@ func (s *StreamConn) cleanupConnectionLocked() {
 	}
 	// Stop persist timer if running
 	s.stopPersistTimerLocked()
+	if s.lingerTimer != nil {
+		s.lingerTimer.Stop()
+	}
 
 	s.cancel()
 	s.closed = true

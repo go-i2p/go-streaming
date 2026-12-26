@@ -879,6 +879,7 @@ func (sm *StreamManager) closeAllConnections() {
 	sm.connections.Range(func(key, value interface{}) bool {
 		if conn, ok := value.(*StreamConn); ok {
 			conn.Close()
+			conn.abort()
 		}
 		return true
 	})

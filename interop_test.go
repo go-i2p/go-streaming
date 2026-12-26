@@ -362,3 +362,27 @@ func TestHandshakeRTT(t *testing.T) {
 		}
 	}
 }
+
+// TestCloseWaitsForAcks verifies that a closed connection stays until the peer
+// has everything we sent, and is gone after that.
+func TestCloseWaitsForAcks(t *testing.T) {
+	manager, conn := newOfflineConn(t)
+	conn.setState(StateClosing)
+	conn.trackPacketForRetransmission(&Packet{SequenceNum: 1, Payload: []byte("x")}, nil)
+	conn.trackPacketForRetransmission(&Packet{SequenceNum: 2, Flags: FlagCLOSE}, nil)
+	conn.lingerLocked()
+
+	_, err := conn.Write([]byte("y"))
+	assert.Error(t, err)
+	_, err = conn.Read(make([]byte, 1))
+	assert.ErrorIs(t, err, io.EOF)
+
+	require.NoError(t, conn.processPacket(&Packet{AckThrough: 2, NACKs: []uint32{1}}))
+	_, known := manager.connections.Load(conn.localStreamID)
+	assert.True(t, known, "the peer is still missing a packet")
+
+	require.NoError(t, conn.processPacket(&Packet{AckThrough: 2}))
+	_, known = manager.connections.Load(conn.localStreamID)
+	assert.False(t, known)
+	assert.Error(t, conn.ctx.Err())
+}
