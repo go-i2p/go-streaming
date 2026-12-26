@@ -353,6 +353,10 @@ const (
 	// Per I2P streaming spec, maximum is 128 packets.
 	MaxWindowSize = 128
 
+	// recvBufferSize holds a full window, so that a fast peer isn't choked
+	// while the reader catches up.
+	recvBufferSize = MaxWindowSize * ECIESMTU
+
 	// DefaultConnectTimeout is the default timeout for Dial operations.
 	DefaultConnectTimeout = 60 * time.Second
 
@@ -507,7 +511,7 @@ func initializeStreamConn(session *go_i2cp.Session, manager *StreamManager, dest
 		rtt:               8 * time.Second,   // Initial RTT estimate
 		rto:               9 * time.Second,   // Initial RTO per spec
 		recvBuf:           recvBuf,
-		recvChan:          make(chan *Packet, 32), // Buffer for incoming packets
+		recvChan:          make(chan *Packet, 2*MaxWindowSize), // Buffer for incoming packets
 		errChan:           make(chan error, 1),
 		ctx:               ctx,
 		cancel:            cancel,
@@ -538,7 +542,7 @@ func createConnectionStruct(session *go_i2cp.Session, manager *StreamManager, de
 		return nil, fmt.Errorf("generate stream ID: %w", err)
 	}
 
-	recvBuf, err := NewBuffer(64 * 1024) // 64KB receive buffer
+	recvBuf, err := NewBuffer(recvBufferSize)
 	if err != nil {
 		return nil, fmt.Errorf("create receive buffer: %w", err)
 	}
@@ -1208,7 +1212,7 @@ func (l *StreamListener) createIncomingConnection(synPkt *Packet, remotePort uin
 		return nil, fmt.Errorf("generate stream ID: %w", err)
 	}
 
-	recvBuf, err := NewBuffer(64 * 1024)
+	recvBuf, err := NewBuffer(recvBufferSize)
 	if err != nil {
 		return nil, fmt.Errorf("create receive buffer: %w", err)
 	}
@@ -1241,7 +1245,7 @@ func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, 
 		rtt:               8 * time.Second,
 		rto:               9 * time.Second,
 		recvBuf:           recvBuf,
-		recvChan:          make(chan *Packet, 32),
+		recvChan:          make(chan *Packet, 2*MaxWindowSize),
 		errChan:           make(chan error, 1),
 		ctx:               ctx,
 		cancel:            cancel,
@@ -2760,6 +2764,9 @@ func (s *StreamConn) handleAckLocked(pkt *Packet) error {
 		s.measureRTTFromAck(pkt.AckThrough)
 		s.cleanupAckedPacketsLocked(oldAck, pkt.AckThrough, pkt.NACKs)
 		s.updateCongestionWindow()
+	} else if pkt.AckThrough == s.ackThrough {
+		// The peer may have received packets it was missing so far.
+		s.cleanupAckedPacketsLocked(s.ackThrough, pkt.AckThrough, pkt.NACKs)
 	}
 
 	s.handleNACKsLocked(pkt.NACKs)
@@ -2809,11 +2816,6 @@ func (s *StreamConn) processInSequencePacketLocked(pkt *Packet, seq uint32) erro
 	s.totalBytesReceived += uint64(n)
 	s.removeFromNACKListLocked(seq)
 	s.deliverBufferedPacketsLocked()
-
-	// Per I2P streaming spec, ackThrough is always valid unless NO_ACK flag is set
-	if pkt.Flags&FlagNoACK == 0 && seqGreaterThan(pkt.AckThrough, s.ackThrough) {
-		s.ackThrough = pkt.AckThrough
-	}
 
 	s.manageChokeStateLocked()
 	s.recvCond.Broadcast()
@@ -2898,12 +2900,15 @@ func (s *StreamConn) handleDataLocked(pkt *Packet) error {
 		return s.processInSequencePacketLocked(pkt, seq)
 	}
 
-	// Case 2: Duplicate or old packet - ignore
+	// Case 2: Duplicate or old packet - the peer missed our ACK, so send it again
 	if seqLessThan(seq, s.recvSeq) {
 		log.WithFields(map[string]interface{}{
 			"expected": s.recvSeq,
 			"got":      seq,
-		}).Debug("duplicate or old packet - ignoring")
+		}).Debug("duplicate or old packet - sending ACK again")
+		if err := s.sendAckLocked(); err != nil {
+			log.WithError(err).Warn("failed to send ACK")
+		}
 		return nil
 	}
 
@@ -3082,6 +3087,9 @@ func (s *StreamConn) cleanupAckedPacketsLocked(oldAck, newAck uint32, currentNAC
 	cleaned := 0
 	nackCountsCleaned := 0
 	for seq := range s.sentPackets {
+		if _, isNacked := nackSet[seq]; isNacked {
+			continue
+		}
 		// Use wrap-around safe comparison for sequence numbers
 		if seqLessThanOrEqual(seq, newAck) {
 			delete(s.sentPackets, seq)
@@ -3177,6 +3185,20 @@ func (s *StreamConn) handleIncomingPacket(pkt *Packet) error {
 	}
 }
 
+// highestReceivedLocked returns the sequence number of the newest packet we
+// have. It goes into AckThrough together with NACKs for the missing packets
+// before it, so that the peer resends those and nothing else.
+// Must be called with s.mu held.
+func (s *StreamConn) highestReceivedLocked() uint32 {
+	highest := s.recvSeq - 1
+	for seq := range s.outOfOrderPackets {
+		if seqGreaterThan(seq, highest) {
+			highest = seq
+		}
+	}
+	return highest
+}
+
 // sendAckLocked sends an ACK packet with optional NACKs for selective retransmission.
 // Per I2P streaming spec: sequenceNum=0 without SYN flag = plain ACK packet.
 // There is no explicit ACK flag; ackThrough is always valid.
@@ -3186,7 +3208,7 @@ func (s *StreamConn) sendAckLocked() error {
 		SendStreamID:  s.remoteStreamID,
 		RecvStreamID:  s.localStreamID,
 		SequenceNum:   0, // seq=0 without SYN = plain ACK per spec
-		AckThrough:    s.recvSeq - 1,
+		AckThrough:    s.highestReceivedLocked(),
 		Flags:         0, // No flags needed for plain ACK
 		OptionalDelay: 0, // Request immediate ACK (MVP: no delay optimization)
 	}
@@ -3211,7 +3233,7 @@ func (s *StreamConn) sendChokeSignalLocked() error {
 		SendStreamID:  s.remoteStreamID,
 		RecvStreamID:  s.localStreamID,
 		SequenceNum:   0, // seq=0 without SYN = plain ACK per spec
-		AckThrough:    s.recvSeq - 1,
+		AckThrough:    s.highestReceivedLocked(),
 		Flags:         FlagDelayRequested, // Only delay flag needed for choke
 		OptionalDelay: SendDelayChoke,     // >= MinDelayChoke = choked per I2P streaming spec
 	}
@@ -3236,7 +3258,7 @@ func (s *StreamConn) sendUnchokeSignalLocked() error {
 		SendStreamID:  s.remoteStreamID,
 		RecvStreamID:  s.localStreamID,
 		SequenceNum:   0, // seq=0 without SYN = plain ACK per spec
-		AckThrough:    s.recvSeq - 1,
+		AckThrough:    s.highestReceivedLocked(),
 		Flags:         FlagDelayRequested, // Only delay flag needed for unchoke
 		OptionalDelay: 0,                  // 0-60000 = not choked
 	}

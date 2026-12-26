@@ -255,3 +255,35 @@ func TestDataWithSYN(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "abc", string(buf[:n]))
 }
+
+// TestAckNewestPacket verifies that an ACK covers the newest packet received
+// and names the missing ones, instead of stopping before the first gap.
+func TestAckNewestPacket(t *testing.T) {
+	_, conn := newOfflineConn(t)
+	conn.recvSeq = 1
+	for _, seq := range []uint32{1, 3, 5} {
+		require.NoError(t, conn.handleDataLocked(&Packet{SequenceNum: seq, Payload: []byte("x")}))
+	}
+	assert.Equal(t, uint32(5), conn.highestReceivedLocked())
+	assert.ElementsMatch(t, []uint32{2, 4}, conn.getNACKListSliceLocked(MaxNACKs))
+
+	require.NoError(t, conn.handleDataLocked(&Packet{SequenceNum: 2, Payload: []byte("x")}))
+	require.NoError(t, conn.handleDataLocked(&Packet{SequenceNum: 4, Payload: []byte("x")}))
+	assert.Equal(t, uint32(5), conn.highestReceivedLocked())
+	assert.Empty(t, conn.nackList)
+}
+
+// TestKeepMissingPackets verifies that a packet the peer reports as missing is
+// kept until the peer has it, even though AckThrough is past it.
+func TestKeepMissingPackets(t *testing.T) {
+	_, conn := newOfflineConn(t)
+	for seq := uint32(1); seq <= 3; seq++ {
+		conn.sentPackets[seq] = &sentPacket{}
+	}
+	require.NoError(t, conn.handleAckLocked(&Packet{AckThrough: 3, NACKs: []uint32{2}}))
+	assert.Len(t, conn.sentPackets, 1)
+	assert.Contains(t, conn.sentPackets, uint32(2))
+
+	require.NoError(t, conn.handleAckLocked(&Packet{AckThrough: 3}))
+	assert.Empty(t, conn.sentPackets)
+}
