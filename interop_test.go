@@ -176,3 +176,29 @@ func TestPeerSignatureWithOfflineKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.Error(t, conn.verifyPeerSignatureLocked(got, "SYN-ACK"), "transient key not signed by the peer")
 }
+
+// TestRepeatedSYN verifies that a SYN the peer sends again, because our SYN-ACK
+// was lost, does not open a second connection.
+func TestRepeatedSYN(t *testing.T) {
+	manager, client := newOfflineConn(t)
+	listener := &StreamListener{manager: manager, session: manager.Session(), localPort: 80, localMTU: DefaultMTU, acceptChan: make(chan *StreamConn, 2)}
+
+	syn := client.buildSYNPacket(nil)
+	syn.FromDestination = client.dest
+	key, err := client.dest.SigningKeyPair()
+	require.NoError(t, err)
+	require.NoError(t, SignPacket(syn, key))
+
+	conn, err := listener.createIncomingConnection(syn, client.localPort, client.dest)
+	require.NoError(t, err)
+	assert.Nil(t, listener.findConnection(syn, client.dest))
+	manager.RegisterConnection(80, client.localPort, client.dest, conn)
+	manager.inbound.Store(conn.remoteStreamID, conn)
+	assert.Same(t, conn, listener.findConnection(syn, client.dest))
+
+	_ = listener.handleIncomingSYN(syn, client.localPort, client.dest)
+	assert.Empty(t, listener.acceptChan)
+
+	manager.unregisterConnection(conn)
+	assert.Nil(t, listener.findConnection(syn, client.dest))
+}

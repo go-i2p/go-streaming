@@ -213,6 +213,8 @@ type StreamConn struct {
 
 	peerOfflineSig *OfflineSig // From the peer's SYN or SYN-ACK, nil if it has none
 
+	handshakeData []byte // The SYN or SYN-ACK we sent, to send it again if it is lost
+
 	// Port numbers for multiplexing (future feature)
 	localPort  uint16
 	remotePort uint16
@@ -348,6 +350,10 @@ const (
 
 	// DefaultConnectTimeout is the default timeout for Dial operations.
 	DefaultConnectTimeout = 60 * time.Second
+
+	// synResendDelay is how long to wait for a SYN-ACK before the SYN is sent
+	// again. It doubles each time.
+	synResendDelay = 3 * time.Second
 
 	// DefaultHandshakeTimeout is the timeout for waiting for SYN-ACK response.
 	DefaultHandshakeTimeout = 30 * time.Second
@@ -695,13 +701,20 @@ func (s *StreamConn) signAndSendPacket(pkt *Packet) error {
 	if err != nil {
 		return fmt.Errorf("marshal SYN: %w", err)
 	}
+	s.handshakeData = data
 
-	stream := go_i2cp.NewStream(data)
-	if err := s.session.SendMessage(s.dest, 6, s.localPort, s.remotePort, stream, 0); err != nil {
+	if err := s.sendViaI2CP(data); err != nil {
 		return fmt.Errorf("send SYN message: %w", err)
 	}
 
 	return nil
+}
+
+// resendHandshake sends our SYN or SYN-ACK again.
+func (s *StreamConn) resendHandshake() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sendViaI2CP(s.handshakeData)
 }
 
 // logSYNSent logs the SYN packet details.
@@ -719,13 +732,24 @@ func (s *StreamConn) logSYNSent(pkt *Packet, nackCount int) {
 
 // waitForSynAck polls for incoming SYN-ACK packet.
 // Reads from recvChan which is populated by handleIncomingPacket.
+// Sends the SYN again, at growing intervals, as either packet may get lost.
 func (s *StreamConn) waitForSynAck(ctx context.Context) (*Packet, error) {
 	log.Debug("waiting for SYN-ACK")
 
+	delay := synResendDelay
+	resend := time.NewTimer(delay)
+	defer resend.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("timeout waiting for SYN-ACK: %w", ctx.Err())
+		case <-resend.C:
+			log.WithField("after", delay).Debug("no SYN-ACK yet, sending SYN again")
+			if err := s.resendHandshake(); err != nil {
+				return nil, fmt.Errorf("resend SYN: %w", err)
+			}
+			delay *= 2
+			resend.Reset(delay)
 		case pkt := <-s.recvChan:
 			if !s.isSynAckPacket(pkt) {
 				s.logIgnoredPacket(pkt)
@@ -1251,6 +1275,10 @@ func (l *StreamListener) handleIncomingSYN(synPkt *Packet, remotePort uint16, re
 		return err
 	}
 	peerDest, _ := l.validateSYNSource(synPkt, remoteDest)
+	if conn := l.findConnection(synPkt, peerDest); conn != nil {
+		log.WithField("remotePort", remotePort).Debug("SYN received again, sending SYN-ACK again")
+		return conn.resendHandshake()
+	}
 	if err := l.checkAccessFilter(peerDest, synPkt); err != nil {
 		return err
 	}
@@ -1269,6 +1297,19 @@ func (l *StreamListener) handleIncomingSYN(synPkt *Packet, remotePort uint16, re
 		conn.cleanupConnectionLocked()
 		conn.mu.Unlock()
 		return err
+	}
+	return nil
+}
+
+// findConnection returns the connection a SYN already created, or nil.
+func (l *StreamListener) findConnection(synPkt *Packet, peerDest *go_i2cp.Destination) *StreamConn {
+	if l.manager == nil {
+		return nil
+	}
+	if v, ok := l.manager.inbound.Load(synPkt.RecvStreamID); ok {
+		if conn := v.(*StreamConn); conn.dest.Base64() == peerDest.Base64() {
+			return conn
+		}
 	}
 	return nil
 }
@@ -1351,6 +1392,7 @@ func (l *StreamListener) validateIncomingSYN(synPkt *Packet, remoteDest *go_i2cp
 func (l *StreamListener) finalizeIncomingConnection(conn *StreamConn, remotePort uint16) error {
 	if l.manager != nil {
 		l.manager.RegisterConnection(l.localPort, remotePort, conn.dest, conn)
+		l.manager.inbound.Store(conn.remoteStreamID, conn)
 	}
 
 	if err := conn.sendSynAck(); err != nil {
@@ -1427,8 +1469,8 @@ func (s *StreamConn) transmitSynAckPacket(pkt *Packet) error {
 	if err != nil {
 		return fmt.Errorf("marshal SYN-ACK: %w", err)
 	}
-	stream := go_i2cp.NewStream(data)
-	if err := s.session.SendMessage(s.dest, 6, s.localPort, s.remotePort, stream, 0); err != nil {
+	s.handshakeData = data
+	if err := s.sendViaI2CP(data); err != nil {
 		return fmt.Errorf("send SYN-ACK message: %w", err)
 	}
 	return nil

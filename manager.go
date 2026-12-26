@@ -34,6 +34,7 @@ type StreamManager struct {
 	// Map of localPort -> *StreamListener or *StreamConn
 	listeners   sync.Map // map[uint16]*StreamListener
 	connections sync.Map // map[uint32]*StreamConn, keyed by local stream ID
+	inbound     sync.Map // map[uint32]*StreamConn, accepted ones by the peer's stream ID
 
 	// Ping/pong handling
 	pingMgr *pingManager
@@ -374,7 +375,7 @@ func (sm *StreamManager) UnregisterConnection(localPort, remotePort uint16, peer
 	sm.connections.Range(func(key, value any) bool {
 		c := value.(*StreamConn)
 		if c.localPort == localPort && c.remotePort == remotePort && (c.dest == peerDest || (c.dest != nil && peerDest != nil && c.dest.Base64() == peerDest.Base64())) {
-			sm.connections.CompareAndDelete(key, c)
+			sm.unregisterConnection(c)
 		}
 		return true
 	})
@@ -386,6 +387,7 @@ func (sm *StreamManager) UnregisterConnection(localPort, remotePort uint16, peer
 
 func (sm *StreamManager) unregisterConnection(c *StreamConn) {
 	sm.connections.CompareAndDelete(c.localStreamID, c)
+	sm.inbound.CompareAndDelete(c.remoteStreamID, c)
 }
 
 // handleIncomingMessage is called by I2CP when messages arrive.
