@@ -1,6 +1,7 @@
 package streaming
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/binary"
 	"fmt"
@@ -98,9 +99,10 @@ func signAndValidate(keyPair *go_i2cp.Ed25519KeyPair, data []byte, expectedLen i
 //   - packet.Flags must have FlagSignatureIncluded set
 //
 // Process:
-//  1. Extract signing public key from FromDestination
-//  2. Marshal packet with signature field zeroed
-//  3. Verify signature against the marshaled data
+//  1. Take the packet as received, or marshal it, with the signature field zeroed
+//  2. If the packet has an offline signature, verify it with the key from
+//     FromDestination and use the transient key it vouches for from here on
+//  3. Verify signature against the packet data
 //
 // Returns error if verification fails or prerequisites are not met.
 func VerifyPacketSignature(pkt *Packet, crypto *go_i2cp.Crypto) error {
@@ -108,17 +110,50 @@ func VerifyPacketSignature(pkt *Packet, crypto *go_i2cp.Crypto) error {
 		return err
 	}
 
-	originalSig := pkt.Signature
-	data, err := marshalWithZeroedSignature(pkt)
+	if pkt.Flags&FlagOfflineSignature != 0 {
+		if crypto == nil {
+			crypto = go_i2cp.NewCrypto()
+		}
+		if err := VerifyOfflineSignature(pkt.OfflineSignature, pkt.FromDestination, crypto); err != nil {
+			return err
+		}
+		return verifyTransientSignature(pkt, pkt.OfflineSignature)
+	}
+
+	data, err := signedData(pkt)
 	if err != nil {
 		return err
 	}
-
-	if !pkt.FromDestination.VerifySignature(data, originalSig) {
+	if !pkt.FromDestination.VerifySignature(data, pkt.Signature) {
 		return fmt.Errorf("signature verification failed: invalid signature")
 	}
-
 	return nil
+}
+
+// verifyTransientSignature verifies a packet's signature with a transient key.
+// The caller must have verified the offline signature the key came with.
+func verifyTransientSignature(pkt *Packet, offsig *OfflineSig) error {
+	if offsig.TransientSigType != SignatureTypeEd25519 {
+		return fmt.Errorf("unsupported transient signature type %d", offsig.TransientSigType)
+	}
+	data, err := signedData(pkt)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(offsig.TransientPublicKey, data, pkt.Signature) {
+		return fmt.Errorf("signature verification failed: invalid transient signature")
+	}
+	return nil
+}
+
+// signedData returns the bytes a packet's signature covers.
+func signedData(pkt *Packet) ([]byte, error) {
+	if pkt.raw == nil {
+		return marshalWithZeroedSignature(pkt)
+	}
+	data := bytes.Clone(pkt.raw)
+	clear(data[pkt.sigOffset : pkt.sigOffset+len(pkt.Signature)])
+	return data, nil
 }
 
 // validateSignaturePrerequisites checks that signature verification can proceed.

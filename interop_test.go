@@ -1,9 +1,11 @@
 package streaming
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	go_i2cp "github.com/go-i2p/go-i2cp"
 	"github.com/stretchr/testify/assert"
@@ -103,4 +105,74 @@ func TestReplayPreventionHash(t *testing.T) {
 		got = binary.BigEndian.AppendUint32(got, nack)
 	}
 	assert.Equal(t, want[:], got)
+}
+
+// receive returns the packet as the peer of conn would see it arrive.
+func receive(t *testing.T, manager *StreamManager, conn *StreamConn, pkt *Packet) (*Packet, error) {
+	t.Helper()
+	data, err := pkt.Marshal()
+	require.NoError(t, err)
+	return manager.unmarshalIncomingPacket(&incomingPacket{payload: data})
+}
+
+// TestPeerSignatureWithoutFrom verifies that a signed packet without a FROM
+// destination is checked against the peer of the connection.
+func TestPeerSignatureWithoutFrom(t *testing.T) {
+	manager, conn := newOfflineConn(t)
+	peerKey, err := conn.dest.SigningKeyPair()
+	require.NoError(t, err)
+	ourKey, err := manager.Session().SigningKeyPair()
+	require.NoError(t, err)
+
+	closePkt := &Packet{SendStreamID: conn.localStreamID, SequenceNum: 1, Flags: FlagCLOSE | FlagSignatureIncluded, FromDestination: conn.dest}
+	require.NoError(t, SignPacket(closePkt, peerKey))
+	got, err := receive(t, manager, conn, closePkt)
+	require.NoError(t, err)
+	assert.NoError(t, conn.verifyPeerSignatureLocked(got, "CLOSE"))
+
+	require.NoError(t, SignPacket(closePkt, ourKey))
+	got, err = receive(t, manager, conn, closePkt)
+	require.NoError(t, err)
+	assert.Error(t, conn.verifyPeerSignatureLocked(got, "CLOSE"), "signed by someone else")
+}
+
+// TestPeerSignatureWithOfflineKey verifies packets signed with a transient key,
+// both with the offline signature and, later in the connection, without it.
+func TestPeerSignatureWithOfflineKey(t *testing.T) {
+	manager, conn := newOfflineConn(t)
+	public, private, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	peerKey, err := conn.dest.SigningKeyPair()
+	require.NoError(t, err)
+	offsig := &OfflineSig{Expires: uint32(time.Now().Add(time.Hour).Unix()), TransientSigType: SignatureTypeEd25519, TransientPublicKey: public}
+	offsig.DestSignature, err = peerKey.Sign(buildOfflineSignatureData(offsig))
+	require.NoError(t, err)
+
+	sign := func(pkt *Packet) {
+		pkt.FromDestination = conn.dest
+		pkt.Signature = make([]byte, ed25519.SignatureSize)
+		data, err := pkt.Marshal()
+		require.NoError(t, err)
+		pkt.Signature = ed25519.Sign(private, data)
+	}
+
+	synAck := &Packet{SendStreamID: conn.localStreamID, RecvStreamID: 9, OfflineSignature: offsig,
+		Flags: FlagSYN | FlagFromIncluded | FlagSignatureIncluded | FlagOfflineSignature}
+	sign(synAck)
+	got, err := receive(t, manager, conn, synAck)
+	require.NoError(t, err)
+	require.NoError(t, conn.verifyPeerSignatureLocked(got, "SYN-ACK"))
+	conn.peerOfflineSig = got.OfflineSignature
+
+	closePkt := &Packet{SendStreamID: conn.localStreamID, RecvStreamID: 9, SequenceNum: 1, Flags: FlagCLOSE | FlagSignatureIncluded}
+	sign(closePkt)
+	got, err = receive(t, manager, conn, closePkt)
+	require.NoError(t, err)
+	assert.NoError(t, conn.verifyPeerSignatureLocked(got, "CLOSE"))
+
+	offsig.DestSignature[0] ^= 1
+	sign(synAck)
+	got, err = receive(t, manager, conn, synAck)
+	require.NoError(t, err)
+	assert.Error(t, conn.verifyPeerSignatureLocked(got, "SYN-ACK"), "transient key not signed by the peer")
 }

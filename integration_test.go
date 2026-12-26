@@ -473,6 +473,7 @@ func TestEndToEnd_CloseHandshake(t *testing.T) {
 		ctx:        ctx,
 		cancel:     cancel,
 	}
+	conn.dest = conn.session.Destination() // the peer, see signTestPeerPacket
 	conn.recvCond = sync.NewCond(&conn.mu)
 
 	go conn.receiveLoop()

@@ -211,6 +211,8 @@ type StreamConn struct {
 	session *go_i2cp.Session
 	dest    *go_i2cp.Destination
 
+	peerOfflineSig *OfflineSig // From the peer's SYN or SYN-ACK, nil if it has none
+
 	// Port numbers for multiplexing (future feature)
 	localPort  uint16
 	remotePort uint16
@@ -725,10 +727,16 @@ func (s *StreamConn) waitForSynAck(ctx context.Context) (*Packet, error) {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("timeout waiting for SYN-ACK: %w", ctx.Err())
 		case pkt := <-s.recvChan:
-			if s.isSynAckPacket(pkt) {
+			if !s.isSynAckPacket(pkt) {
+				s.logIgnoredPacket(pkt)
+				continue
+			}
+			s.mu.Lock()
+			err := s.verifyPeerSignatureLocked(pkt, "SYN-ACK")
+			s.mu.Unlock()
+			if err == nil {
 				return pkt, nil
 			}
-			s.logIgnoredPacket(pkt)
 		}
 	}
 }
@@ -773,6 +781,7 @@ func (s *StreamConn) processSynAck(pkt *Packet) error {
 
 	s.recvSeq = pkt.SequenceNum + 1
 	s.remoteStreamID = pkt.RecvStreamID
+	s.peerOfflineSig = pkt.OfflineSignature
 	s.ackThrough = pkt.AckThrough
 	s.extractRemoteMTUFromSynAck(pkt)
 	s.extractRemoteProfileFromSynAck(pkt)
@@ -1156,6 +1165,7 @@ func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, 
 		limiter:           l.limiter,
 		session:           l.session,
 		dest:              peerDest,
+		peerOfflineSig:    synPkt.OfflineSignature,
 		localPort:         l.localPort,
 		remotePort:        remotePort,
 		localStreamID:     localStreamID,
@@ -2249,27 +2259,40 @@ func (s *StreamConn) handleFinalAckLocked(pkt *Packet) error {
 	return nil
 }
 
+// verifyPeerSignatureLocked checks that a packet was signed by the peer of this
+// connection. A peer with an offline key sends it in its SYN or SYN-ACK only,
+// so it is kept for the packets that follow.
+// Must be called with s.mu held.
+func (s *StreamConn) verifyPeerSignatureLocked(pkt *Packet, name string) error {
+	if pkt.Flags&FlagSignatureIncluded == 0 {
+		return fmt.Errorf("%s signature verification failed - no signature flag included", name)
+	}
+	if pkt.FromDestination == nil || s.dest == nil || pkt.FromDestination.Base64() != s.dest.Base64() {
+		return fmt.Errorf("%s signature verification failed - destination mismatch", name)
+	}
+
+	var err error
+	if s.peerOfflineSig != nil && pkt.Flags&FlagOfflineSignature == 0 {
+		err = verifyTransientSignature(pkt, s.peerOfflineSig)
+	} else {
+		err = VerifyPacketSignature(pkt, nil)
+	}
+	if err != nil {
+		log.WithError(err).Warn(name + " signature verification failed - rejecting packet")
+		return fmt.Errorf("%s signature verification failed: %w", name, err)
+	}
+	log.Debug(name + " signature verified successfully")
+	return nil
+}
+
 // handleCloseLocked processes a CLOSE packet.
 // Must be called with s.mu held.
 func (s *StreamConn) handleCloseLocked(pkt *Packet) error {
 	log.Debug("received CLOSE")
 
-	if pkt.Flags&FlagSignatureIncluded == 0 {
-		return fmt.Errorf("CLOSE signature verification failed - no signature flag included")
+	if err := s.verifyPeerSignatureLocked(pkt, "CLOSE"); err != nil {
+		return err
 	}
-
-	// ensures the signature is coming from the established peer
-	if pkt.FromDestination == nil || s.dest == nil || pkt.FromDestination.Base64() != s.dest.Base64() {
-		return fmt.Errorf("CLOSE signature verification failed - destination mismatch")
-	}
-
-	// Verify CLOSE signature if present
-	if err := VerifyPacketSignature(pkt, nil); err != nil {
-		log.WithError(err).Warn("CLOSE signature verification failed - rejecting packet")
-		return fmt.Errorf("CLOSE signature verification failed: %w", err)
-	}
-
-	log.Debug("CLOSE signature verified successfully")
 
 	switch s.state {
 	case StateEstablished:
@@ -2297,21 +2320,9 @@ func (s *StreamConn) handleCloseLocked(pkt *Packet) error {
 func (s *StreamConn) handleResetLocked(pkt *Packet) error {
 	log.Warn("received RESET - aborting connection")
 
-	if pkt.Flags&FlagSignatureIncluded == 0 {
-		return fmt.Errorf("RESET signature verification failed - no signature flag included")
+	if err := s.verifyPeerSignatureLocked(pkt, "RESET"); err != nil {
+		return err
 	}
-
-	// ensures the signature is coming from the established peer
-	if pkt.FromDestination == nil || s.dest == nil || pkt.FromDestination.Base64() != s.dest.Base64() {
-		return fmt.Errorf("RESET signature verification failed - destination mismatch")
-	}
-
-	// Verify RESET signature if present
-	if err := VerifyPacketSignature(pkt, nil); err != nil {
-		log.WithError(err).Warn("RESET signature verification failed - rejecting packet")
-		return fmt.Errorf("RESET signature verification failed: %w", err)
-	}
-	log.Debug("RESET signature verified successfully")
 
 	s.setState(StateClosed)
 	s.cleanupConnectionLocked()

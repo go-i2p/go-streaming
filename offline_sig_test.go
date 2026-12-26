@@ -284,7 +284,7 @@ func TestOfflineSigMultipleTypes(t *testing.T) {
 				AckThrough:       99,
 				Flags:            FlagFromIncluded | FlagSignatureIncluded | FlagOfflineSignature,
 				FromDestination:  dest,
-				Signature:        make([]byte, 64),
+				Signature:        make([]byte, signatureLengthForType(int(tt.transientType))),
 				OfflineSignature: offsig,
 				Payload:          []byte("test"),
 			}
