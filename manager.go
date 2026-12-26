@@ -827,7 +827,15 @@ func (sm *StreamManager) handleSynPacket(pkt *Packet, incoming *incomingPacket) 
 // The connection is found by our stream ID alone, as peers may answer from a
 // different port than the one that was dialed.
 func (sm *StreamManager) routeToConnection(pkt *Packet, incoming *incomingPacket) {
-	if connIface, ok := sm.connections.Load(pkt.SendStreamID); ok {
+	connIface, ok := sm.connections.Load(pkt.SendStreamID)
+	if pkt.SendStreamID == 0 {
+		// The peer sent this before our SYN-ACK told it our stream ID.
+		if connIface, ok = sm.inbound.Load(pkt.RecvStreamID); !ok {
+			log.WithField("localPort", incoming.destPort).Debug("dropping packet that arrived before its SYN")
+			return
+		}
+	}
+	if ok {
 		conn := connIface.(*StreamConn)
 		conn.mu.Lock()
 		valid := conn.remoteStreamID == 0 || pkt.RecvStreamID == conn.remoteStreamID

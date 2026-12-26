@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/binary"
+	"io"
 	"testing"
 	"time"
 
@@ -201,4 +202,56 @@ func TestRepeatedSYN(t *testing.T) {
 
 	manager.unregisterConnection(conn)
 	assert.Nil(t, listener.findConnection(syn, client.dest))
+}
+
+// TestDataAroundHandshake verifies that data sent with the SYN-ACK, data that
+// overtakes it, and data that a CLOSE overtakes all reach the reader.
+func TestDataAroundHandshake(t *testing.T) {
+	_, conn := newOfflineConn(t)
+	peerKey, err := conn.dest.SigningKeyPair()
+	require.NoError(t, err)
+	conn.sendSeq = 1 // the SYN was sent
+	conn.setState(StateSynSent)
+
+	conn.earlyPackets = []*Packet{{RecvStreamID: 9, SequenceNum: 2, Payload: []byte("c")}}
+	require.NoError(t, conn.processSynAck(&Packet{RecvStreamID: 9, Flags: FlagSYN, Payload: []byte("a")}))
+	conn.finishHandshake()
+	require.NoError(t, conn.processPacket(&Packet{RecvStreamID: 9, SequenceNum: 1, Payload: []byte("b")}))
+
+	closePkt := &Packet{RecvStreamID: 9, SequenceNum: 4, Flags: FlagCLOSE | FlagSignatureIncluded, FromDestination: conn.dest, Payload: []byte("e")}
+	require.NoError(t, SignPacket(closePkt, peerKey))
+	require.NoError(t, conn.processPacket(closePkt))
+	assert.False(t, conn.closed, "data before the CLOSE is still missing")
+	require.NoError(t, conn.processPacket(&Packet{RecvStreamID: 9, SequenceNum: 3, Payload: []byte("d")}))
+	assert.True(t, conn.closed)
+
+	got, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	assert.Equal(t, "abcde", string(got))
+}
+
+// TestDataWithSYN verifies that a listener takes data sent with the SYN, and
+// data packets sent before the peer knows our stream ID.
+func TestDataWithSYN(t *testing.T) {
+	manager, client := newOfflineConn(t)
+	listener := &StreamListener{manager: manager, session: manager.Session(), localPort: 80, localMTU: DefaultMTU}
+	syn := client.buildSYNPacket(nil)
+	syn.Payload = []byte("a")
+	conn, err := listener.createIncomingConnection(syn, client.localPort, client.dest)
+	require.NoError(t, err)
+	manager.RegisterConnection(80, client.localPort, client.dest, conn)
+	manager.inbound.Store(conn.remoteStreamID, conn)
+	conn.setState(StateSynRcvd)
+
+	deliver(t, manager, client, 80, &Packet{RecvStreamID: client.localStreamID, SequenceNum: 1, Flags: FlagNoACK, Payload: []byte("b")})
+	require.Len(t, conn.recvChan, 1)
+	require.NoError(t, conn.processPacket(<-conn.recvChan))
+	assert.Equal(t, StateSynRcvd, conn.state, "the peer has not seen our SYN-ACK yet")
+	require.NoError(t, conn.processPacket(&Packet{RecvStreamID: client.localStreamID, SequenceNum: 2, Payload: []byte("c")}))
+	assert.Equal(t, StateEstablished, conn.state)
+
+	buf := make([]byte, 8)
+	n, err := conn.Read(buf)
+	require.NoError(t, err)
+	assert.Equal(t, "abc", string(buf[:n]))
 }

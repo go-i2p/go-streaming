@@ -215,6 +215,11 @@ type StreamConn struct {
 
 	handshakeData []byte // The SYN or SYN-ACK we sent, to send it again if it is lost
 
+	earlyPackets []*Packet // Packets that arrived before the SYN-ACK
+
+	closeReceived bool   // The peer sent a CLOSE
+	closeSeq      uint32 // Its sequence number, everything before it must be read first
+
 	// Port numbers for multiplexing (future feature)
 	localPort  uint16
 	remotePort uint16
@@ -582,10 +587,26 @@ func performHandshake(conn *StreamConn, timeout time.Duration) error {
 		return err
 	}
 
-	conn.setState(StateEstablished)
+	conn.finishHandshake()
 	startConnectionGoroutines(conn)
 	logConnectionEstablished(conn)
 	return nil
+}
+
+// finishHandshake marks the connection as established and processes what the
+// peer sent with or before its SYN-ACK.
+func (s *StreamConn) finishHandshake() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.setState(StateEstablished)
+	for _, pkt := range s.earlyPackets {
+		if err := s.dispatchPacketByFlags(pkt); err != nil {
+			log.WithError(err).WithField("seq", pkt.SequenceNum).Warn("failed to process packet")
+		}
+	}
+	s.earlyPackets = nil
+	s.finishCloseLocked()
 }
 
 // completeHandshake waits for SYN-ACK and sends final ACK.
@@ -752,7 +773,9 @@ func (s *StreamConn) waitForSynAck(ctx context.Context) (*Packet, error) {
 			resend.Reset(delay)
 		case pkt := <-s.recvChan:
 			if !s.isSynAckPacket(pkt) {
-				s.logIgnoredPacket(pkt)
+				if len(s.earlyPackets) < MaxWindowSize {
+					s.earlyPackets = append(s.earlyPackets, pkt)
+				}
 				continue
 			}
 			s.mu.Lock()
@@ -780,11 +803,6 @@ func (s *StreamConn) isSynAckPacket(pkt *Packet) bool {
 	return false
 }
 
-// logIgnoredPacket logs when a non-SYN-ACK packet is received during handshake.
-func (s *StreamConn) logIgnoredPacket(pkt *Packet) {
-	log.WithField("flags", pkt.Flags).Debug("received non-SYN-ACK packet while waiting, ignoring")
-}
-
 // processSynAck validates and extracts information from SYN-ACK packet.
 // Sets remote sequence number, negotiates MTU, and initializes ackThrough.
 //
@@ -810,6 +828,24 @@ func (s *StreamConn) processSynAck(pkt *Packet) error {
 	s.extractRemoteMTUFromSynAck(pkt)
 	s.extractRemoteProfileFromSynAck(pkt)
 	s.logSynAckProcessed(pkt)
+	return s.takeHandshakeDataLocked(pkt)
+}
+
+// takeHandshakeDataLocked keeps the data and the CLOSE a peer may send along
+// with its SYN or SYN-ACK.
+// Must be called with s.mu held.
+func (s *StreamConn) takeHandshakeDataLocked(pkt *Packet) error {
+	if pkt.Flags&FlagCLOSE != 0 {
+		s.closeReceived, s.closeSeq = true, pkt.SequenceNum
+	}
+	if len(pkt.Payload) == 0 {
+		return nil
+	}
+	n, err := s.recvBuf.Write(pkt.Payload)
+	if err != nil {
+		return fmt.Errorf("buffer handshake data: %w", err)
+	}
+	s.totalBytesReceived += uint64(n)
 	return nil
 }
 
@@ -1178,6 +1214,9 @@ func (l *StreamListener) createIncomingConnection(synPkt *Packet, remotePort uin
 	}
 
 	conn := l.initConnectionState(synPkt, remotePort, peerDest, localStreamID, recvBuf)
+	if err := conn.takeHandshakeDataLocked(synPkt); err != nil {
+		return nil, err
+	}
 	return conn, nil
 }
 
@@ -1405,7 +1444,7 @@ func (l *StreamListener) finalizeIncomingConnection(conn *StreamConn, remotePort
 	conn.mu.Lock()
 	conn.setState(StateSynRcvd)
 	conn.mu.Unlock()
-	go conn.receiveLoop()
+	startConnectionGoroutines(conn)
 
 	return l.queueConnectionForAccept(conn, remotePort)
 }
@@ -1493,7 +1532,8 @@ func (s *StreamConn) validateWriteStateLocked() error {
 	if s.closed {
 		return fmt.Errorf("connection closed")
 	}
-	if s.state != StateEstablished {
+	// An accepted connection can answer before the peer acknowledged our SYN-ACK.
+	if s.state != StateEstablished && s.state != StateSynRcvd {
 		return fmt.Errorf("connection not established (state: %s)", s.state)
 	}
 	if !s.writeDeadline.IsZero() && time.Now().After(s.writeDeadline) {
@@ -1879,6 +1919,7 @@ func (s *StreamConn) consumeBufferDataLocked(buf []byte) (int, error) {
 func (s *StreamConn) handlePostReadActionsLocked() {
 	if len(s.outOfOrderPackets) > 0 {
 		s.deliverBufferedPacketsLocked()
+		s.finishCloseLocked()
 	}
 
 	if s.sendingChoke {
@@ -2200,13 +2241,19 @@ func (s *StreamConn) logProcessingPacket(pkt *Packet) {
 // Note: Order matters! More specific cases first. Plain ACK must be checked before
 // data payload to ensure packets with seq=0 are handled correctly.
 func (s *StreamConn) dispatchPacketByFlags(pkt *Packet) error {
+	if s.state == StateSynRcvd && pkt.Flags&(FlagSYN|FlagRESET|FlagNoACK) == 0 {
+		// The peer has our SYN-ACK. It may tell us so with a plain ACK or
+		// with its first data, so the packet is processed as usual below.
+		s.setState(StateEstablished)
+	}
+
 	switch {
+	case pkt.Flags&FlagSYN != 0 && pkt.SendStreamID > 0 && s.state != StateSynSent:
+		// The peer sent its SYN-ACK again, so our ACK was lost.
+		return s.sendAckLocked()
 	case pkt.Flags&FlagSYN != 0 && pkt.SendStreamID > 0:
 		// SYN-ACK: SYN flag set and has a stream ID (response, not initial SYN)
 		return s.handleSynAckLocked(pkt)
-	case s.state == StateSynRcvd && pkt.Flags&FlagSYN == 0 && pkt.Flags&FlagCLOSE == 0 && pkt.Flags&FlagRESET == 0:
-		// Final ACK of three-way handshake: not SYN/CLOSE/RESET while in SynRcvd state
-		return s.handleFinalAckLocked(pkt)
 	case pkt.Flags&FlagCLOSE != 0:
 		return s.handleCloseLocked(pkt)
 	case pkt.Flags&FlagRESET != 0:
@@ -2217,11 +2264,22 @@ func (s *StreamConn) dispatchPacketByFlags(pkt *Packet) error {
 		// send an ACK, which is correct. This case must be checked BEFORE the
 		// data payload case to handle plain ACK packets with any payload correctly.
 		return s.handleAckLocked(pkt)
-	case len(pkt.Payload) > 0:
-		return s.handleDataLocked(pkt)
 	default:
-		log.WithField("flags", pkt.Flags).Debug("packet with no recognized flags")
+		return s.receiveDataLocked(pkt)
 	}
+}
+
+// receiveDataLocked processes the ACK and the data of a packet with a sequence
+// number. The data may be empty, the packet still counts.
+// Must be called with s.mu held.
+func (s *StreamConn) receiveDataLocked(pkt *Packet) error {
+	if err := s.handleAckLocked(pkt); err != nil {
+		return err
+	}
+	if err := s.handleDataLocked(pkt); err != nil {
+		return err
+	}
+	s.finishCloseLocked()
 	return nil
 }
 
@@ -2263,44 +2321,6 @@ func (s *StreamConn) handleSynAckLocked(pkt *Packet) error {
 	return nil
 }
 
-// handleFinalAckLocked processes the final ACK of handshake (server side).
-// Must be called with s.mu held.
-func (s *StreamConn) handleFinalAckLocked(pkt *Packet) error {
-	log.WithField("ack", pkt.AckThrough).Debug("received final ACK")
-
-	// Verify ACK is for our SYN-ACK
-	if pkt.AckThrough != s.sendSeq-1 {
-		log.WithFields(map[string]interface{}{
-			"expected": s.sendSeq - 1,
-			"got":      pkt.AckThrough,
-		}).Warn("ACK number mismatch")
-	}
-
-	// Initialize ackThrough from the final ACK of the 3-way handshake.
-	// This is critical: the client's ACK acknowledges our SYN-ACK (with AckThrough = 0).
-	// We must initialize ackThrough here so that subsequent ACK comparisons
-	// using seqGreaterThan() work correctly. Without this, ackThrough stays at 0
-	// and seqGreaterThan(small_positive, 0) can fail due to signed int32 overflow.
-	s.ackThrough = pkt.AckThrough
-
-	// Transition to ESTABLISHED
-	s.setState(StateEstablished)
-
-	// Start retransmit timer now that we're established
-	// (receiveLoop was already started in handleIncomingSYN)
-	go s.retransmitTimer()
-
-	// Start inactivity timer for keepalive detection
-	go s.inactivityTimer()
-
-	log.WithFields(map[string]interface{}{
-		"state":         s.state.String(),
-		"negotiatedMTU": s.getNegotiatedMTULocked(),
-	}).Info("server-side connection established")
-
-	return nil
-}
-
 // verifyPeerSignatureLocked checks that a packet was signed by the peer of this
 // connection. A peer with an offline key sends it in its SYN or SYN-ACK only,
 // so it is kept for the packets that follow.
@@ -2336,8 +2356,24 @@ func (s *StreamConn) handleCloseLocked(pkt *Packet) error {
 		return err
 	}
 
+	s.closeReceived, s.closeSeq = true, pkt.SequenceNum
+	if pkt.SequenceNum > 0 {
+		return s.receiveDataLocked(pkt)
+	}
+	s.finishCloseLocked()
+	return s.handleAckLocked(pkt)
+}
+
+// finishCloseLocked closes the connection if the peer sent a CLOSE and
+// everything it sent before that has arrived.
+// Must be called with s.mu held.
+func (s *StreamConn) finishCloseLocked() {
+	if !s.closeReceived || s.closed || !seqLessThan(s.closeSeq, s.recvSeq) {
+		return
+	}
+
 	switch s.state {
-	case StateEstablished:
+	case StateEstablished, StateSynRcvd:
 		// Peer initiated close - send CLOSE response
 		if err := s.sendCloseLocked(); err != nil {
 			log.WithError(err).Warn("failed to send CLOSE response")
@@ -2353,8 +2389,6 @@ func (s *StreamConn) handleCloseLocked(pkt *Packet) error {
 	default:
 		log.WithField("state", s.state.String()).Warn("unexpected CLOSE")
 	}
-
-	return nil
 }
 
 // handleResetLocked processes a RESET packet.
@@ -3360,7 +3394,7 @@ func (s *StreamConn) Close() error {
 // sendCloseIfEstablished sends a CLOSE packet if the connection is established.
 // Must be called with s.mu held.
 func (s *StreamConn) sendCloseIfEstablished() {
-	if s.state != StateEstablished {
+	if s.state != StateEstablished && s.state != StateSynRcvd {
 		return
 	}
 
