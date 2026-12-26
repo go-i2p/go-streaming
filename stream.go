@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -374,6 +375,9 @@ const (
 	// lingerTimeout is how long a closed connection is kept for a peer that
 	// doesn't have everything we sent. Java I2P waits this long too.
 	lingerTimeout = 5 * time.Minute
+
+	// maxTimeoutResends is how many packets are resent at once after a timeout.
+	maxTimeoutResends = 16
 
 	// synAckDelay is how long a SYN-ACK waits for data to take along.
 	synAckDelay = 100 * time.Millisecond
@@ -2094,7 +2098,10 @@ func (s *StreamConn) findTimedOutPacketsLocked() []uint32 {
 		}
 	}
 
-	return timedOutSeqs
+	// Resend at most half of the packets in flight, the oldest first.
+	slices.SortFunc(timedOutSeqs, func(a, b uint32) int { return int(int32(a - b)) })
+	limit := min(maxTimeoutResends, (len(s.sentPackets)+1)/2)
+	return timedOutSeqs[:min(limit, len(timedOutSeqs))]
 }
 
 // applyExponentialBackoffLocked doubles the RTO per RFC 6298 (capped at MaxRTO).

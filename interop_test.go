@@ -431,3 +431,18 @@ func TestNothingOvertakesSynAck(t *testing.T) {
 	assert.NotEqual(t, StateSynRcvd, conn.state)
 	assert.False(t, conn.closePending)
 }
+
+// TestTimeoutResendsOldest verifies that a timeout does not resend the whole
+// window at once.
+func TestTimeoutResendsOldest(t *testing.T) {
+	_, conn := newOfflineConn(t)
+	conn.session = nil
+	conn.rto = time.Second
+	for seq := uint32(10); seq < 74; seq++ {
+		conn.sentPackets[seq] = &sentPacket{sentTime: time.Now().Add(-time.Minute)}
+	}
+	require.NoError(t, conn.checkRetransmissions())
+	for seq, info := range conn.sentPackets {
+		assert.Equal(t, seq < 10+maxTimeoutResends, info.retryCount == 1, "packet %d", seq)
+	}
+}
