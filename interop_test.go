@@ -386,3 +386,24 @@ func TestCloseWaitsForAcks(t *testing.T) {
 	assert.False(t, known)
 	assert.Error(t, conn.ctx.Err())
 }
+
+// TestResendOncePerRTT verifies that many ACKs with the same missing packet
+// make us send it, and reduce the window, only once per round trip.
+func TestResendOncePerRTT(t *testing.T) {
+	_, conn := newOfflineConn(t)
+	conn.session = nil
+	conn.srtt = time.Minute
+	conn.cwnd = 64
+	conn.sentPackets[5] = &sentPacket{sentTime: time.Now()}
+	for range 10 {
+		conn.handleNACKsLocked([]uint32{5})
+	}
+	assert.Equal(t, 1, conn.sentPackets[5].retryCount)
+	assert.Equal(t, uint32(32), conn.cwnd)
+
+	conn.sentPackets[5].sentTime = time.Now().Add(-2 * time.Minute)
+	for range 2 {
+		conn.handleNACKsLocked([]uint32{5})
+	}
+	assert.Equal(t, 2, conn.sentPackets[5].retryCount, "lost again")
+}

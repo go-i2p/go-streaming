@@ -221,6 +221,8 @@ type StreamConn struct {
 	closeReceived bool   // The peer sent a CLOSE
 	closeSeq      uint32 // Its sequence number, everything before it must be read first
 
+	windowReducedAt time.Time // Last time the window was reduced because of a loss
+
 	lingering   bool        // Closed by us, but the peer doesn't have everything yet
 	lingerTimer *time.Timer // Gives up on a peer that never answers
 
@@ -2518,8 +2520,8 @@ func (s *StreamConn) getResendDelaySeconds() uint8 {
 // Must be called with s.mu held.
 func (s *StreamConn) measureRTTFromAck(ackThrough uint32) {
 	info, exists := s.sentPackets[ackThrough]
-	if !exists {
-		return
+	if !exists || info.retryCount > 0 {
+		return // unknown which of the packets was acknowledged
 	}
 
 	rtt := time.Since(info.sentTime)
@@ -2574,6 +2576,12 @@ func (s *StreamConn) handleNACKsLocked(nacks []uint32) {
 	retransmitTriggered := false
 
 	for _, nackSeq := range nacks {
+		// An ACK can't cover a packet that was just sent again. Peers that send
+		// an ACK for every packet would make us send it many times.
+		if info, ok := s.sentPackets[nackSeq]; ok && info.retryCount > 0 && time.Since(info.sentTime) < s.srtt {
+			continue
+		}
+
 		// Increment NACK count for this sequence
 		s.nackCounts[nackSeq]++
 		count := s.nackCounts[nackSeq]
@@ -2587,9 +2595,13 @@ func (s *StreamConn) handleNACKsLocked(nacks []uint32) {
 		// Only trigger fast retransmit after receiving threshold NACKs
 		if count >= FastRetransmitThreshold {
 			if !retransmitTriggered {
-				// Only reduce window once per batch of NACKs (on first retransmit)
+				// Only reduce window once per batch of NACKs (on first retransmit),
+				// and once per RTT as all of them come from the same window
 				retransmitTriggered = true
-				s.reduceCongestionWindowLocked()
+				if time.Since(s.windowReducedAt) >= s.srtt {
+					s.windowReducedAt = time.Now()
+					s.reduceCongestionWindowLocked()
+				}
 			}
 
 			if err := s.retransmitPacketLocked(nackSeq); err != nil {
