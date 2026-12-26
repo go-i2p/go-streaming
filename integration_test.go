@@ -430,6 +430,23 @@ func TestEndToEnd_BidirectionalCommunication(t *testing.T) {
 	t.Log("Bidirectional communication test passed")
 }
 
+// signTestPeerPacket signs a packet as if it came from the remote peer.
+// The signature is produced with the session's signing key pair and the
+// packet's FromDestination is set to the session destination, mirroring how
+// sendCloseLocked signs outgoing CLOSE packets.
+func signTestPeerPacket(t *testing.T, conn *StreamConn, pkt *Packet) {
+	t.Helper()
+
+	require.NotNil(t, conn.session, "connection must have an I2CP session")
+
+	pkt.Flags |= FlagSignatureIncluded | FlagFromIncluded
+	pkt.FromDestination = conn.session.Destination()
+
+	keyPair, err := conn.session.SigningKeyPair()
+	require.NoError(t, err)
+	require.NoError(t, SignPacket(pkt, keyPair))
+}
+
 // TestEndToEnd_CloseHandshake tests the bidirectional CLOSE handshake.
 func TestEndToEnd_CloseHandshake(t *testing.T) {
 	recvBuf, err := NewBuffer(32768)
