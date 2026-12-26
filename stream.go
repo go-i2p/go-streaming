@@ -2698,46 +2698,26 @@ func (s *StreamConn) stopPersistTimerLocked() {
 	}
 }
 
-// sendProbePacketLocked sends a small probe packet while choked.
-// Per I2P streaming spec: "occasional 'probe' data packets to compensate for
-// possible lost unchoke packets."
-// The probe is a minimal data packet (1 byte) to elicit an ACK/unchoke from the peer.
+// sendProbePacketLocked sends the oldest unacknowledged packet again while
+// choked. The peer answers it with an ACK that tells whether we are still
+// choked, in case its unchoke was lost.
 // Must be called with s.mu held.
 func (s *StreamConn) sendProbePacketLocked() {
-	if s.session == nil || s.closed {
+	if s.session == nil || s.closed || len(s.sentPackets) == 0 {
 		return
 	}
 
-	// Build a minimal probe packet with 1 byte of data
-	// This is just enough to trigger an ACK response from the peer
-	pkt := &Packet{
-		SendStreamID: s.remoteStreamID,
-		RecvStreamID: s.localStreamID,
-		SequenceNum:  s.sendSeq,
-		AckThrough:   s.recvSeq - 1,
-		Payload:      []byte{0}, // Minimal probe payload
+	oldest := s.sendSeq
+	for seq := range s.sentPackets {
+		if seqLessThan(seq, oldest) {
+			oldest = seq
+		}
 	}
-
-	// Marshal and send
-	data, err := pkt.Marshal()
-	if err != nil {
-		log.WithError(err).Warn("failed to marshal probe packet")
-		return
-	}
-
-	// Per TCP persist timer semantics, we DO increment sequence
-	// so the peer can ACK it properly
-	s.sendSeq++
-
-	// Send probe packet using I2CP
-	stream := go_i2cp.NewStream(data)
-	err = s.session.SendMessage(s.dest, 6, s.localPort, s.remotePort, stream, 0)
-	if err != nil {
+	if err := s.retransmitPacketLocked(oldest); err != nil {
 		log.WithError(err).Warn("failed to send probe packet")
 		return
 	}
-
-	log.WithField("seq", pkt.SequenceNum).Debug("sent probe packet while choked")
+	log.WithField("seq", oldest).Debug("sent probe packet while choked")
 }
 
 // handleOptionalDelayLocked processes the choke/unchoke mechanism.
