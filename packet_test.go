@@ -149,24 +149,6 @@ func TestPacketMarshalBigEndian(t *testing.T) {
 	}
 }
 
-// TestGenerateISN verifies ISN generation produces valid random values.
-func TestGenerateISN(t *testing.T) {
-	// Generate multiple ISNs and verify they're different (randomness check)
-	seen := make(map[uint32]bool)
-	iterations := 100
-
-	for i := 0; i < iterations; i++ {
-		isn, err := generateISN()
-		require.NoError(t, err, "generateISN should not fail")
-
-		assert.False(t, seen[isn], "generateISN() produced duplicate value %d", isn)
-		seen[isn] = true
-	}
-
-	// Verify we got 100 unique values (extremely unlikely to fail with crypto/rand)
-	assert.Equal(t, iterations, len(seen), "generateISN() should produce unique values")
-}
-
 // TestPacketFlags verifies flag constants are correct per I2P spec.
 // Per https://geti2p.net/spec/streaming - bit order 15....0 (15 is MSB)
 func TestPacketFlags(t *testing.T) {

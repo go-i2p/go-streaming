@@ -711,24 +711,6 @@ func (p *Packet) Unmarshal(data []byte) error {
 	return nil
 }
 
-// generateISN generates a random Initial Sequence Number.
-// Per RFC 6528 and I2P streaming spec, ISN should be unpredictable
-// to prevent sequence number attacks.
-//
-// Returns a cryptographically random 32-bit value.
-func generateISN() (uint32, error) {
-	log.Debug("generating initial sequence number")
-	var isn [4]byte
-	_, err := rand.Read(isn[:])
-	if err != nil {
-		log.WithError(err).Debug("failed to generate random ISN")
-		return 0, fmt.Errorf("generate random ISN: %w", err)
-	}
-	isn32 := binary.BigEndian.Uint32(isn[:])
-	log.WithField("isn", isn32).Debug("ISN generated")
-	return isn32, nil
-}
-
 // generateStreamID generates a random stream ID for connection identification.
 // Per I2P streaming spec, stream IDs must be:
 //   - Random (not sequential or predictable)

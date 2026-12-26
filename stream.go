@@ -344,6 +344,10 @@ const (
 	// Per I2P streaming spec, start with 6 packets if no control block data available.
 	DefaultWindowSize = 6
 
+	// initialSequenceNum is the sequence number of the SYN and the SYN-ACK.
+	// Peers expect 0 and take the packets for something else otherwise.
+	initialSequenceNum = 0
+
 	// MaxWindowSize is the maximum window size in packets.
 	// Per I2P streaming spec, maximum is 128 packets.
 	MaxWindowSize = 128
@@ -400,7 +404,7 @@ const (
 
 // Dial initiates a connection to the specified I2P destination.
 // This implements the client side of the three-way handshake:
-//  1. Send SYN packet with our MTU and random ISN
+//  1. Send SYN packet with our MTU
 //  2. Wait for SYN-ACK response
 //  3. Send ACK to complete handshake
 //
@@ -476,26 +480,10 @@ func validateConnectionParams(session *go_i2cp.Session, dest *go_i2cp.Destinatio
 	return nil
 }
 
-// generateConnectionIdentifiers creates the initial sequence number and stream ID.
-// Returns ISN, localStreamID, and any error.
-func generateConnectionIdentifiers() (uint32, uint32, error) {
-	isn, err := generateISN()
-	if err != nil {
-		return 0, 0, fmt.Errorf("generate ISN: %w", err)
-	}
-
-	localStreamID, err := generateISN()
-	if err != nil {
-		return 0, 0, fmt.Errorf("generate stream ID: %w", err)
-	}
-
-	return isn, localStreamID, nil
-}
-
 // initializeStreamConn creates and initializes a StreamConn with the given parameters.
 // Sets up all fields, buffers, channels, and condition variables.
 func initializeStreamConn(session *go_i2cp.Session, manager *StreamManager, dest *go_i2cp.Destination,
-	localPort, remotePort uint16, mtu int, isn, localStreamID uint32, recvBuf *RecvBuffer,
+	localPort, remotePort uint16, mtu int, localStreamID uint32, recvBuf *RecvBuffer,
 	ctx context.Context, cancel context.CancelFunc,
 ) *StreamConn {
 	conn := &StreamConn{
@@ -506,7 +494,7 @@ func initializeStreamConn(session *go_i2cp.Session, manager *StreamManager, dest
 		remotePort:        remotePort,
 		localStreamID:     localStreamID,
 		remoteStreamID:    0, // Will be set from SYN-ACK
-		sendSeq:           isn,
+		sendSeq:           initialSequenceNum,
 		recvSeq:           0,                 // Will be set from SYN-ACK
 		windowSize:        DefaultWindowSize, // Per spec: initial window is 6 packets
 		cwnd:              DefaultWindowSize, // Congestion window starts at 6
@@ -540,9 +528,9 @@ func createConnectionStruct(session *go_i2cp.Session, manager *StreamManager, de
 		return nil, err
 	}
 
-	isn, localStreamID, err := generateConnectionIdentifiers()
+	localStreamID, err := generateStreamID()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("generate stream ID: %w", err)
 	}
 
 	recvBuf, err := NewBuffer(64 * 1024) // 64KB receive buffer
@@ -553,7 +541,7 @@ func createConnectionStruct(session *go_i2cp.Session, manager *StreamManager, de
 	ctx, cancel := context.WithCancel(context.Background())
 
 	conn := initializeStreamConn(session, manager, dest, localPort, remotePort, mtu,
-		isn, localStreamID, recvBuf, ctx, cancel)
+		localStreamID, recvBuf, ctx, cancel)
 
 	// Apply TCB cache data if available (RFC 2140 control block sharing)
 	if manager != nil && manager.tcbCache != nil {
@@ -577,7 +565,6 @@ func createConnectionStruct(session *go_i2cp.Session, manager *StreamManager, de
 	log.WithFields(map[string]interface{}{
 		"localPort":  localPort,
 		"remotePort": remotePort,
-		"isn":        isn,
 		"mtu":        mtu,
 	}).Info("initiating connection")
 
@@ -779,7 +766,6 @@ func (s *StreamConn) logIgnoredPacket(pkt *Packet) {
 //
 // Per I2P streaming spec (Setup section), validates:
 //   - AckThrough acknowledges our SYN (must equal our sendSeq)
-//   - Remote sequence number (peer's ISN) is valid
 //
 // Returns error if validation fails, which indicates a potentially malicious
 // or malformed SYN-ACK that should not be processed.
@@ -792,10 +778,6 @@ func (s *StreamConn) processSynAck(pkt *Packet) error {
 	if err := s.validateSynAckAckThrough(pkt); err != nil {
 		return err
 	}
-
-	// Validate the remote's sequence number (their ISN)
-	// This provides additional security by detecting anomalous values
-	s.validateRemoteSequenceNum(pkt)
 
 	s.recvSeq = pkt.SequenceNum + 1
 	s.remoteStreamID = pkt.RecvStreamID
@@ -822,18 +804,6 @@ func (s *StreamConn) validateSynAckAckThrough(pkt *Packet) error {
 		return fmt.Errorf("invalid SYN-ACK: expected AckThrough=%d, got %d", expectedAck, pkt.AckThrough)
 	}
 	return nil
-}
-
-// validateRemoteSequenceNum checks if the peer's ISN is reasonable.
-// While any 32-bit value is technically valid, a sequence number of 0
-// is statistically unlikely (1 in 2^32) for a legitimate random ISN.
-// We log a warning but don't reject, as 0 is technically possible.
-func (s *StreamConn) validateRemoteSequenceNum(pkt *Packet) {
-	if pkt.SequenceNum == 0 {
-		// Sequence 0 is unusual for a randomly generated ISN (1 in 2^32 chance)
-		// but technically valid, so we warn but don't reject
-		log.WithField("remoteStreamID", pkt.SendStreamID).Warn("SYN-ACK has sequence number 0; unusual for random ISN but accepting")
-	}
 }
 
 // extractRemoteMTUFromSynAck extracts and negotiates MTU from the SYN-ACK packet.
@@ -1090,7 +1060,7 @@ func (l *StreamListener) Close() error {
 //
 // Steps:
 //  1. Validate SYN packet
-//  2. Generate random ISN for our side
+//  2. Generate a random stream ID for our side
 //  3. Create connection structure
 //  4. Send SYN-ACK with our MTU
 //  5. Register connection with manager
@@ -1172,11 +1142,6 @@ func extractRemoteMTU(synPkt *Packet, localMTU uint16) uint16 {
 // createIncomingConnection creates a new StreamConn for an incoming SYN.
 // Returns the connection and any error.
 func (l *StreamListener) createIncomingConnection(synPkt *Packet, remotePort uint16, peerDest *go_i2cp.Destination) (*StreamConn, error) {
-	isn, err := generateISN()
-	if err != nil {
-		return nil, fmt.Errorf("generate ISN: %w", err)
-	}
-
 	localStreamID, err := generateStreamID()
 	if err != nil {
 		return nil, fmt.Errorf("generate stream ID: %w", err)
@@ -1187,12 +1152,12 @@ func (l *StreamListener) createIncomingConnection(synPkt *Packet, remotePort uin
 		return nil, fmt.Errorf("create receive buffer: %w", err)
 	}
 
-	conn := l.initConnectionState(synPkt, remotePort, peerDest, isn, localStreamID, recvBuf)
+	conn := l.initConnectionState(synPkt, remotePort, peerDest, localStreamID, recvBuf)
 	return conn, nil
 }
 
 // initConnectionState creates a new StreamConn with initialized state from handshake parameters.
-func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, peerDest *go_i2cp.Destination, isn, localStreamID uint32, recvBuf *RecvBuffer) *StreamConn {
+func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, peerDest *go_i2cp.Destination, localStreamID uint32, recvBuf *RecvBuffer) *StreamConn {
 	ctx, cancel := context.WithCancel(context.Background())
 	conn := &StreamConn{
 		manager:           l.manager,
@@ -1203,7 +1168,7 @@ func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, 
 		remotePort:        remotePort,
 		localStreamID:     localStreamID,
 		remoteStreamID:    synPkt.RecvStreamID,
-		sendSeq:           isn,
+		sendSeq:           initialSequenceNum,
 		recvSeq:           synPkt.SequenceNum + 1,
 		windowSize:        DefaultWindowSize, // Per spec: initial window is 6 packets
 		cwnd:              DefaultWindowSize, // Congestion window starts at 6
@@ -2227,7 +2192,7 @@ func (s *StreamConn) handleSynAckLocked(pkt *Packet) error {
 	s.remoteStreamID = pkt.RecvStreamID
 	log.WithField("remoteSeq", pkt.SequenceNum).Debug("received SYN-ACK")
 
-	// Extract remote ISN and MTU
+	// Extract remote sequence number and MTU
 	s.recvSeq = pkt.SequenceNum + 1 // Next expected sequence
 
 	// Extract MTU from packet if present (FlagMaxPacketSizeIncluded)
@@ -2268,7 +2233,7 @@ func (s *StreamConn) handleFinalAckLocked(pkt *Packet) error {
 	}
 
 	// Initialize ackThrough from the final ACK of the 3-way handshake.
-	// This is critical: the client's ACK acknowledges our SYN-ACK (with AckThrough = our ISN).
+	// This is critical: the client's ACK acknowledges our SYN-ACK (with AckThrough = 0).
 	// We must initialize ackThrough here so that subsequent ACK comparisons
 	// using seqGreaterThan() work correctly. Without this, ackThrough stays at 0
 	// and seqGreaterThan(small_positive, 0) can fail due to signed int32 overflow.

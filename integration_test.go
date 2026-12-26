@@ -614,16 +614,13 @@ func TestHandshakeWithSignatures(t *testing.T) {
 		require.NoError(t, err)
 
 		// Create SYN packet as sendSYN() would
-		isn, err := generateISN()
-		require.NoError(t, err)
-
 		streamID, err := generateStreamID()
 		require.NoError(t, err)
 
 		synPkt := &Packet{
 			SendStreamID:    0, // Always 0 in initial SYN
 			RecvStreamID:    streamID,
-			SequenceNum:     isn,
+			SequenceNum:     initialSequenceNum,
 			Flags:           FlagSYN | FlagFromIncluded | FlagSignatureIncluded,
 			FromDestination: clientDest,
 			NACKs:           make([]uint32, 8), // Replay prevention
@@ -1013,8 +1010,7 @@ func TestSequenceNumbering(t *testing.T) {
 	})
 
 	t.Run("sequence numbers work across connection lifecycle", func(t *testing.T) {
-		isn, err := generateISN()
-		require.NoError(t, err)
+		var isn uint32 = initialSequenceNum
 
 		// SYN
 		syn := &Packet{

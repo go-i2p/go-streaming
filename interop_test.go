@@ -70,3 +70,17 @@ func TestSentStreamIDs(t *testing.T) {
 	assert.Equal(t, uint32(9), reset.SendStreamID)
 	assert.Equal(t, uint32(0), reset.RecvStreamID)
 }
+
+// TestInitialSequenceNumber verifies that the SYN and SYN-ACK are packet 0.
+func TestInitialSequenceNumber(t *testing.T) {
+	manager, conn := newOfflineConn(t)
+	assert.Zero(t, conn.buildSYNPacket(nil).SequenceNum)
+
+	listener := &StreamListener{manager: manager, session: manager.Session(), localPort: 80, localMTU: DefaultMTU}
+	incoming, err := listener.createIncomingConnection(conn.buildSYNPacket(nil), 10001, conn.dest)
+	require.NoError(t, err)
+	synAck := incoming.buildSynAckPacket()
+	assert.Zero(t, synAck.SequenceNum)
+	assert.Zero(t, synAck.AckThrough)
+	assert.Equal(t, conn.localStreamID, synAck.SendStreamID)
+}
