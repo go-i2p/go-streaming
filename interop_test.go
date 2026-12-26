@@ -342,3 +342,23 @@ func TestECDSAPeerSignature(t *testing.T) {
 		})
 	}
 }
+
+// TestHandshakeRTT verifies that the handshake gives the first RTT sample, but
+// not if its packet was sent twice.
+func TestHandshakeRTT(t *testing.T) {
+	for _, resent := range []bool{false, true} {
+		_, conn := newOfflineConn(t)
+		conn.sendSeq = 1
+		conn.rto = 9 * time.Second
+		conn.handshakeSent = time.Now().Add(-time.Second)
+		if resent {
+			_ = conn.resendHandshake()
+		}
+		require.NoError(t, conn.processSynAck(&Packet{RecvStreamID: 9, Flags: FlagSYN}))
+		if resent {
+			assert.Equal(t, 9*time.Second, conn.rto)
+		} else {
+			assert.InDelta(t, 3*time.Second, conn.rto, float64(100*time.Millisecond))
+		}
+	}
+}

@@ -213,7 +213,8 @@ type StreamConn struct {
 
 	peerOfflineSig *OfflineSig // From the peer's SYN or SYN-ACK, nil if it has none
 
-	handshakeData []byte // The SYN or SYN-ACK we sent, to send it again if it is lost
+	handshakeData []byte    // The SYN or SYN-ACK we sent, to send it again if it is lost
+	handshakeSent time.Time // When we sent it, zero if we had to send it again
 
 	earlyPackets []*Packet // Packets that arrived before the SYN-ACK
 
@@ -726,7 +727,7 @@ func (s *StreamConn) signAndSendPacket(pkt *Packet) error {
 	if err != nil {
 		return fmt.Errorf("marshal SYN: %w", err)
 	}
-	s.handshakeData = data
+	s.handshakeData, s.handshakeSent = data, time.Now()
 
 	if err := s.sendViaI2CP(data); err != nil {
 		return fmt.Errorf("send SYN message: %w", err)
@@ -739,7 +740,19 @@ func (s *StreamConn) signAndSendPacket(pkt *Packet) error {
 func (s *StreamConn) resendHandshake() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.handshakeSent = time.Time{}
 	return s.sendViaI2CP(s.handshakeData)
+}
+
+// measureHandshakeRTTLocked takes the first RTT sample from the handshake, so
+// that lost data isn't resent only after the long initial RTO. There is no
+// sample if the packet was sent twice, as it is unknown which one was answered.
+// Must be called with s.mu held.
+func (s *StreamConn) measureHandshakeRTTLocked() {
+	if !s.handshakeSent.IsZero() {
+		s.updateRTTEstimate(time.Since(s.handshakeSent))
+		s.calculateRTO()
+	}
 }
 
 // logSYNSent logs the SYN packet details.
@@ -831,6 +844,7 @@ func (s *StreamConn) processSynAck(pkt *Packet) error {
 	s.ackThrough = pkt.AckThrough
 	s.extractRemoteMTUFromSynAck(pkt)
 	s.extractRemoteProfileFromSynAck(pkt)
+	s.measureHandshakeRTTLocked()
 	s.logSynAckProcessed(pkt)
 	return s.takeHandshakeDataLocked(pkt)
 }
@@ -1512,7 +1526,7 @@ func (s *StreamConn) transmitSynAckPacket(pkt *Packet) error {
 	if err != nil {
 		return fmt.Errorf("marshal SYN-ACK: %w", err)
 	}
-	s.handshakeData = data
+	s.handshakeData, s.handshakeSent = data, time.Now()
 	if err := s.sendViaI2CP(data); err != nil {
 		return fmt.Errorf("send SYN-ACK message: %w", err)
 	}
@@ -2248,6 +2262,7 @@ func (s *StreamConn) dispatchPacketByFlags(pkt *Packet) error {
 	if s.state == StateSynRcvd && pkt.Flags&(FlagSYN|FlagRESET|FlagNoACK) == 0 {
 		// The peer has our SYN-ACK. It may tell us so with a plain ACK or
 		// with its first data, so the packet is processed as usual below.
+		s.measureHandshakeRTTLocked()
 		s.setState(StateEstablished)
 	}
 
