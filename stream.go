@@ -224,8 +224,9 @@ type StreamConn struct {
 	remotePort uint16
 
 	// Stream IDs per I2P streaming spec (random, non-zero)
+	// The peer puts localStreamID in SendStreamID, we put remoteStreamID there.
 	localStreamID  uint32 // Our random stream ID
-	remoteStreamID uint32 // Peer's stream ID (extracted from SYN-ACK)
+	remoteStreamID uint32 // Peer's stream ID (RecvStreamID of its SYN or SYN-ACK)
 
 	// Sequence tracking per I2P streaming spec
 	sendSeq    uint32 // Our current sequence number (increments by 1 per packet)
@@ -797,7 +798,7 @@ func (s *StreamConn) processSynAck(pkt *Packet) error {
 	s.validateRemoteSequenceNum(pkt)
 
 	s.recvSeq = pkt.SequenceNum + 1
-	s.remoteStreamID = pkt.SendStreamID
+	s.remoteStreamID = pkt.RecvStreamID
 	s.ackThrough = pkt.AckThrough
 	s.extractRemoteMTUFromSynAck(pkt)
 	s.extractRemoteProfileFromSynAck(pkt)
@@ -886,11 +887,11 @@ func (s *StreamConn) sendACK() error {
 	// The ackThrough field is always valid (unless NO_ACK is set on initial SYN).
 	// A plain ACK packet has sequenceNum=0 and no SYN flag.
 	pkt := &Packet{
-		SendStreamID: s.localStreamID,  // Our stream ID
-		RecvStreamID: s.remoteStreamID, // Peer's stream ID
-		SequenceNum:  0,                // seq=0 without SYN = plain ACK per spec
-		AckThrough:   s.recvSeq - 1,    // ACK the SYN-ACK
-		Flags:        0,                // No flags needed for plain ACK
+		SendStreamID: s.remoteStreamID,
+		RecvStreamID: s.localStreamID,
+		SequenceNum:  0,             // seq=0 without SYN = plain ACK per spec
+		AckThrough:   s.recvSeq - 1, // ACK the SYN-ACK
+		Flags:        0,             // No flags needed for plain ACK
 	}
 
 	data, err := pkt.Marshal()
@@ -1431,8 +1432,8 @@ func (s *StreamConn) buildSynAckPacket() *Packet {
 		flags |= FlagProfileInteractive
 	}
 	return &Packet{
-		SendStreamID:    s.localStreamID,
-		RecvStreamID:    s.remoteStreamID,
+		SendStreamID:    s.remoteStreamID,
+		RecvStreamID:    s.localStreamID,
 		SequenceNum:     s.sendSeq,
 		AckThrough:      s.recvSeq - 1,
 		Flags:           flags,
@@ -1669,8 +1670,8 @@ func (s *StreamConn) setupWindowWaitTimer() (*time.Timer, chan struct{}) {
 // we will wait before retransmitting if no ACK is received.
 func (s *StreamConn) sendDataChunk(chunk []byte) error {
 	pkt := &Packet{
-		SendStreamID: s.localStreamID,
-		RecvStreamID: s.remoteStreamID,
+		SendStreamID: s.remoteStreamID,
+		RecvStreamID: s.localStreamID,
 		SequenceNum:  s.sendSeq,
 		AckThrough:   s.recvSeq - 1,
 		Flags:        0, // No flags needed for data packet
@@ -2223,7 +2224,7 @@ func (s *StreamConn) handleSynAckLocked(pkt *Packet) error {
 		return fmt.Errorf("unexpected SYN-ACK")
 	}
 
-	s.remoteStreamID = pkt.SendStreamID
+	s.remoteStreamID = pkt.RecvStreamID
 	log.WithField("remoteSeq", pkt.SequenceNum).Debug("received SYN-ACK")
 
 	// Extract remote ISN and MTU
@@ -2629,8 +2630,8 @@ func (s *StreamConn) sendProbePacketLocked() {
 	// Build a minimal probe packet with 1 byte of data
 	// This is just enough to trigger an ACK response from the peer
 	pkt := &Packet{
-		SendStreamID: s.localStreamID,
-		RecvStreamID: s.remoteStreamID,
+		SendStreamID: s.remoteStreamID,
+		RecvStreamID: s.localStreamID,
 		SequenceNum:  s.sendSeq,
 		AckThrough:   s.recvSeq - 1,
 		Payload:      []byte{0}, // Minimal probe payload
@@ -3138,9 +3139,9 @@ func (s *StreamConn) handleIncomingPacket(pkt *Packet) error {
 // Must be called with s.mu held.
 func (s *StreamConn) sendAckLocked() error {
 	pkt := &Packet{
-		SendStreamID:  s.localStreamID,  // Our stream ID
-		RecvStreamID:  s.remoteStreamID, // Peer's stream ID
-		SequenceNum:   0,                // seq=0 without SYN = plain ACK per spec
+		SendStreamID:  s.remoteStreamID,
+		RecvStreamID:  s.localStreamID,
+		SequenceNum:   0, // seq=0 without SYN = plain ACK per spec
 		AckThrough:    s.recvSeq - 1,
 		Flags:         0, // No flags needed for plain ACK
 		OptionalDelay: 0, // Request immediate ACK (MVP: no delay optimization)
@@ -3163,8 +3164,8 @@ func (s *StreamConn) sendAckLocked() error {
 // Must be called with s.mu held.
 func (s *StreamConn) sendChokeSignalLocked() error {
 	pkt := &Packet{
-		SendStreamID:  s.localStreamID,
-		RecvStreamID:  s.remoteStreamID,
+		SendStreamID:  s.remoteStreamID,
+		RecvStreamID:  s.localStreamID,
 		SequenceNum:   0, // seq=0 without SYN = plain ACK per spec
 		AckThrough:    s.recvSeq - 1,
 		Flags:         FlagDelayRequested, // Only delay flag needed for choke
@@ -3188,8 +3189,8 @@ func (s *StreamConn) sendChokeSignalLocked() error {
 // Must be called with s.mu held.
 func (s *StreamConn) sendUnchokeSignalLocked() error {
 	pkt := &Packet{
-		SendStreamID:  s.localStreamID,
-		RecvStreamID:  s.remoteStreamID,
+		SendStreamID:  s.remoteStreamID,
+		RecvStreamID:  s.localStreamID,
 		SequenceNum:   0, // seq=0 without SYN = plain ACK per spec
 		AckThrough:    s.recvSeq - 1,
 		Flags:         FlagDelayRequested, // Only delay flag needed for unchoke
@@ -3411,8 +3412,8 @@ func (s *StreamConn) wakeBlockedGoroutines() {
 // Must be called with s.mu held.
 func (s *StreamConn) sendCloseLocked() error {
 	pkt := &Packet{
-		SendStreamID: s.localStreamID,  // Our stream ID
-		RecvStreamID: s.remoteStreamID, // Peer's stream ID
+		SendStreamID: s.remoteStreamID,
+		RecvStreamID: s.localStreamID,
 		SequenceNum:  s.sendSeq,
 		AckThrough:   s.recvSeq - 1,
 		Flags:        FlagCLOSE,

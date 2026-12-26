@@ -33,7 +33,7 @@ type StreamManager struct {
 	// Connection routing
 	// Map of localPort -> *StreamListener or *StreamConn
 	listeners   sync.Map // map[uint16]*StreamListener
-	connections sync.Map // map[connKey]*StreamConn
+	connections sync.Map // map[uint32]*StreamConn, keyed by local stream ID
 
 	// Ping/pong handling
 	pingMgr *pingManager
@@ -77,13 +77,6 @@ type lookupResult struct {
 	address string
 	dest    *go_i2cp.Destination
 	ready   chan struct{}
-}
-
-// connKey uniquely identifies a connection
-type connKey struct {
-	localPort  uint16
-	remotePort uint16
-	streamID   uint32 // Local random ID the connection holds the authenticated peer.
 }
 
 // incomingPacket represents a received I2CP message
@@ -369,8 +362,7 @@ func (sm *StreamManager) LookupDestination(ctx context.Context, hostname string)
 
 // RegisterConnection registers a connection for incoming packet routing.
 func (sm *StreamManager) RegisterConnection(localPort, remotePort uint16, peerDest *go_i2cp.Destination, conn *StreamConn) {
-	key := connKey{localPort: localPort, remotePort: remotePort, streamID: conn.localStreamID}
-	sm.connections.Store(key, conn)
+	sm.connections.Store(conn.localStreamID, conn)
 	log.WithFields(map[string]interface{}{
 		"localPort":  localPort,
 		"remotePort": remotePort,
@@ -393,7 +385,7 @@ func (sm *StreamManager) UnregisterConnection(localPort, remotePort uint16, peer
 }
 
 func (sm *StreamManager) unregisterConnection(c *StreamConn) {
-	sm.connections.CompareAndDelete(connKey{localPort: c.localPort, remotePort: c.remotePort, streamID: c.localStreamID}, c)
+	sm.connections.CompareAndDelete(c.localStreamID, c)
 }
 
 // handleIncomingMessage is called by I2CP when messages arrive.
@@ -642,8 +634,7 @@ func (sm *StreamManager) unmarshalIncomingPacket(incoming *incomingPacket) (*Pac
 	// A signed control packet may omit FROM. Resolve its verification identity
 	// from the existing stream, never from the unauthenticated I2CP callback.
 	if len(incoming.payload) >= 22 {
-		key := connKey{localPort: incoming.destPort, remotePort: incoming.srcPort, streamID: binary.BigEndian.Uint32(incoming.payload[4:8])}
-		if v, ok := sm.connections.Load(key); ok {
+		if v, ok := sm.connections.Load(binary.BigEndian.Uint32(incoming.payload[:4])); ok {
 			pkt.FromDestination = v.(*StreamConn).dest
 		}
 	}
@@ -827,16 +818,20 @@ func (sm *StreamManager) handleSynPacket(pkt *Packet, incoming *incomingPacket) 
 		return
 	}
 	log.WithField("destPort", incoming.destPort).Debug("SYN packet for port with no listener - sending RESET")
-	sm.sendResetPacket(incoming.srcDest, pkt.SendStreamID, incoming.destPort, incoming.srcPort)
+	sm.sendResetPacket(incoming.srcDest, pkt.RecvStreamID, incoming.destPort, incoming.srcPort)
 }
 
 // routeToConnection routes a packet to an existing connection or sends RESET.
+// The connection is found by our stream ID alone, as peers may answer from a
+// different port than the one that was dialed.
 func (sm *StreamManager) routeToConnection(pkt *Packet, incoming *incomingPacket) {
-	key := connKey{localPort: incoming.destPort, remotePort: incoming.srcPort, streamID: pkt.RecvStreamID}
-	if connIface, ok := sm.connections.Load(key); ok {
+	if connIface, ok := sm.connections.Load(pkt.SendStreamID); ok {
 		conn := connIface.(*StreamConn)
 		conn.mu.Lock()
-		valid := pkt.SendStreamID != 0 && (conn.remoteStreamID == 0 || pkt.SendStreamID == conn.remoteStreamID)
+		valid := conn.remoteStreamID == 0 || pkt.RecvStreamID == conn.remoteStreamID
+		if pkt.Flags&FlagRESET != 0 && pkt.RecvStreamID == 0 {
+			valid = true // a peer that lost the connection has no stream ID to send
+		}
 		if incoming.srcDest != nil && (conn.dest == nil || incoming.srcDest.Base64() != conn.dest.Base64()) {
 			valid = false
 		}
@@ -846,11 +841,15 @@ func (sm *StreamManager) routeToConnection(pkt *Packet, incoming *incomingPacket
 		}
 		return
 	}
+	if pkt.Flags&FlagRESET != 0 {
+		log.WithField("localPort", incoming.destPort).Debug("RESET for unknown connection")
+		return
+	}
 	log.WithFields(map[string]interface{}{
 		"localPort":  incoming.destPort,
 		"remotePort": incoming.srcPort,
 	}).Debug("packet for unknown connection - sending RESET")
-	sm.sendResetPacket(incoming.srcDest, pkt.SendStreamID, incoming.destPort, incoming.srcPort)
+	sm.sendResetPacket(incoming.srcDest, pkt.RecvStreamID, incoming.destPort, incoming.srcPort)
 }
 
 // closeAllConnections closes all registered connections.
@@ -898,14 +897,14 @@ func (sm *StreamManager) handleLeaseSet2(session *go_i2cp.Session, leaseSet *go_
 //   - Connection limit exceeded (when implemented)
 //
 // The RESET packet contains:
-//   - SendStreamID: 0 (we don't have a local stream for this)
-//   - RecvStreamID: The sender's stream ID (so they know which connection to reset)
+//   - SendStreamID: The sender's stream ID (so they know which connection to reset)
+//   - RecvStreamID: 0 (we don't have a local stream for this)
 //   - Flags: FlagRESET
 //   - Optional signature if session has signing capability
 //
 // Parameters:
 //   - dest: The remote destination to send the RESET to
-//   - remoteStreamID: The stream ID from the received packet (becomes RecvStreamID)
+//   - remoteStreamID: The stream ID from the received packet (becomes SendStreamID)
 //   - localPort: Our local port (for logging)
 //   - remotePort: Remote port to send to
 func (sm *StreamManager) sendResetPacket(dest *go_i2cp.Destination, remoteStreamID uint32, localPort, remotePort uint16) {
@@ -946,8 +945,8 @@ func (sm *StreamManager) validateResetPrerequisites(dest *go_i2cp.Destination) e
 // createResetPacket builds a RESET packet with the given remote stream ID.
 func (sm *StreamManager) createResetPacket(remoteStreamID uint32) *Packet {
 	return &Packet{
-		SendStreamID:    0,              // No local stream
-		RecvStreamID:    remoteStreamID, // Remote's stream ID
+		SendStreamID:    remoteStreamID, // Remote's stream ID
+		RecvStreamID:    0,              // No local stream
 		SequenceNum:     0,              // Not relevant for RESET
 		AckThrough:      0,              // Not relevant for RESET
 		Flags:           FlagRESET | FlagSignatureIncluded | FlagFromIncluded,

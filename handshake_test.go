@@ -349,8 +349,8 @@ func TestProcessSynAck(t *testing.T) {
 	}
 
 	synAckPkt := &Packet{
-		SendStreamID: 5678,
-		RecvStreamID: 1234,
+		SendStreamID: 1234,
+		RecvStreamID: 5678,
 		SequenceNum:  100,         // Remote ISN
 		AckThrough:   41,          // ACKing our SYN (must match sendSeq - 1 = original ISN)
 		Flags:        FlagSYN | 0, // No flags needed - ackThrough always valid per spec
@@ -384,8 +384,8 @@ func TestProcessSynAck_InvalidAckThrough(t *testing.T) {
 	}
 
 	synAckPkt := &Packet{
-		SendStreamID: 5678,
-		RecvStreamID: 1234,
+		SendStreamID: 1234,
+		RecvStreamID: 5678,
 		SequenceNum:  100,
 		AckThrough:   99, // Wrong! Should be 41 (sendSeq - 1) to ACK our SYN
 		Flags:        FlagSYN,
@@ -419,8 +419,8 @@ func TestProcessSynAck_ZeroSequenceNumber(t *testing.T) {
 	}
 
 	synAckPkt := &Packet{
-		SendStreamID: 5678,
-		RecvStreamID: 1234,
+		SendStreamID: 1234,
+		RecvStreamID: 5678,
 		SequenceNum:  0,  // Zero ISN - unusual but technically valid
 		AckThrough:   41, // Correctly ACKs our SYN (sendSeq - 1)
 		Flags:        FlagSYN,

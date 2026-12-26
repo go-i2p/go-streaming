@@ -231,15 +231,19 @@ func TestEndToEnd_ConnectionMultiplexing(t *testing.T) {
 			session:    manager.Session(),
 			localPort:  8080,
 			remotePort: uint16(12345 + i),
-			sendSeq:    1000,
-			recvSeq:    5000,
-			state:      StateEstablished,
-			localMTU:   DefaultMTU,
-			remoteMTU:  DefaultMTU,
-			recvBuf:    recvBuf,
-			recvChan:   make(chan *Packet, 10),
-			ctx:        ctx,
-			cancel:     cancel,
+
+			localStreamID:  uint32(100 + i),
+			remoteStreamID: uint32(12345 + i),
+
+			sendSeq:   1000,
+			recvSeq:   5000,
+			state:     StateEstablished,
+			localMTU:  DefaultMTU,
+			remoteMTU: DefaultMTU,
+			recvBuf:   recvBuf,
+			recvChan:  make(chan *Packet, 10),
+			ctx:       ctx,
+			cancel:    cancel,
 		}
 		conn.recvCond = sync.NewCond(&conn.mu)
 
@@ -250,8 +254,7 @@ func TestEndToEnd_ConnectionMultiplexing(t *testing.T) {
 
 	// Verify all connections are registered
 	for i, conn := range connections {
-		key := connKey{localPort: 8080, remotePort: conn.remotePort, streamID: conn.localStreamID}
-		if connIface, ok := manager.connections.Load(key); ok {
+		if connIface, ok := manager.connections.Load(conn.localStreamID); ok {
 			retrievedConn := connIface.(*StreamConn)
 			assert.Equal(t, conn.remotePort, retrievedConn.remotePort, "Connection %d", i)
 		} else {
@@ -262,8 +265,8 @@ func TestEndToEnd_ConnectionMultiplexing(t *testing.T) {
 	// Send packet to each connection
 	for i, conn := range connections {
 		pkt := &Packet{
-			SendStreamID: uint32(conn.remotePort),
-			RecvStreamID: uint32(conn.localPort),
+			SendStreamID: conn.localStreamID,
+			RecvStreamID: conn.remoteStreamID,
 			SequenceNum:  5000, // Match current recvSeq
 			AckThrough:   1000,
 			Flags:        0,                                    // No flags needed - ackThrough always valid per spec
@@ -541,6 +544,8 @@ func TestEndToEnd_ConcurrentStressTest(t *testing.T) {
 					recvChan:   make(chan *Packet, 5),
 					ctx:        ctx,
 					cancel:     cancel,
+
+					localStreamID: uint32(port),
 				}
 				conn.recvCond = sync.NewCond(&conn.mu)
 
@@ -1233,6 +1238,8 @@ func Benchmark_EndToEnd_ConnectionLookup(b *testing.B) {
 			recvChan:   make(chan *Packet, 5),
 			ctx:        ctx,
 			cancel:     cancel,
+
+			localStreamID: uint32(port),
 		}
 		conn.recvCond = sync.NewCond(&conn.mu)
 		manager.RegisterConnection(8080, port, manager.Session().Destination(), conn)
@@ -1240,8 +1247,6 @@ func Benchmark_EndToEnd_ConnectionLookup(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		port := uint16(10000 + (i % 100))
-		key := connKey{localPort: 8080, remotePort: port, streamID: 0}
-		manager.connections.Load(key)
+		manager.connections.Load(uint32(10000 + (i % 100)))
 	}
 }
