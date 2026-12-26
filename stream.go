@@ -223,8 +223,9 @@ type StreamConn struct {
 
 	windowReducedAt time.Time // Last time the window was reduced because of a loss
 
-	lingering   bool        // Closed by us, but the peer doesn't have everything yet
-	lingerTimer *time.Timer // Gives up on a peer that never answers
+	lingering    bool        // Closed by us, but the peer doesn't have everything yet
+	closePending bool        // Closed by us before the handshake was done, CLOSE is sent after it
+	lingerTimer  *time.Timer // Gives up on a peer that never answers
 
 	// Port numbers for multiplexing (future feature)
 	localPort  uint16
@@ -373,6 +374,9 @@ const (
 	// lingerTimeout is how long a closed connection is kept for a peer that
 	// doesn't have everything we sent. Java I2P waits this long too.
 	lingerTimeout = 5 * time.Minute
+
+	// synAckDelay is how long a SYN-ACK waits for data to take along.
+	synAckDelay = 100 * time.Millisecond
 
 	// DefaultHandshakeTimeout is the timeout for waiting for SYN-ACK response.
 	DefaultHandshakeTimeout = 30 * time.Second
@@ -749,6 +753,9 @@ func (s *StreamConn) signAndSendPacket(pkt *Packet) error {
 func (s *StreamConn) resendHandshake() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.handshakeData == nil {
+		return nil // not sent yet
+	}
 	s.handshakeSent = time.Time{}
 	return s.sendViaI2CP(s.handshakeData)
 }
@@ -1454,24 +1461,24 @@ func (l *StreamListener) validateIncomingSYN(synPkt *Packet, remoteDest *go_i2cp
 	return l.verifySYNReplayPrevention(synPkt)
 }
 
-// finalizeIncomingConnection registers the connection, sends SYN-ACK, and starts the receive loop.
+// finalizeIncomingConnection registers the connection, starts the receive loop,
+// and schedules the SYN-ACK in case there is nothing to send with it soon.
 func (l *StreamListener) finalizeIncomingConnection(conn *StreamConn, remotePort uint16) error {
 	if l.manager != nil {
 		l.manager.RegisterConnection(l.localPort, remotePort, conn.dest, conn)
 		l.manager.inbound.Store(conn.remoteStreamID, conn)
 	}
 
-	if err := conn.sendSynAck(); err != nil {
-		if l.manager != nil {
-			l.manager.unregisterConnection(conn)
-		}
-		return fmt.Errorf("send SYN-ACK: %w", err)
-	}
-
 	conn.mu.Lock()
 	conn.setState(StateSynRcvd)
 	conn.mu.Unlock()
 	startConnectionGoroutines(conn)
+	time.AfterFunc(synAckDelay, func() {
+		if err := conn.sendSynAck(); err != nil {
+			log.WithError(err).Warn("failed to send SYN-ACK")
+			conn.abort()
+		}
+	})
 
 	return l.queueConnectionForAccept(conn, remotePort)
 }
@@ -1481,8 +1488,18 @@ func (l *StreamListener) finalizeIncomingConnection(conn *StreamConn, remotePort
 func (s *StreamConn) sendSynAck() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.sendSynAckLocked(nil)
+}
+
+// sendSynAckLocked sends the SYN-ACK with the first data, if it wasn't sent yet.
+// Must be called with s.mu held.
+func (s *StreamConn) sendSynAckLocked(payload []byte) error {
+	if s.sendSeq != initialSequenceNum || s.cleanupDone {
+		return nil
+	}
 
 	pkt := s.buildSynAckPacket()
+	pkt.Payload = payload
 
 	if err := s.signSynAckPacket(pkt); err != nil {
 		return err
@@ -1494,6 +1511,7 @@ func (s *StreamConn) sendSynAck() error {
 
 	s.logSentSynAck(pkt)
 	s.sendSeq++
+	s.totalBytesSent += uint64(len(payload))
 	return nil
 }
 
@@ -1688,11 +1706,22 @@ func (s *StreamConn) handleChokeWaitLocked() error {
 	return s.waitForChokeFallback()
 }
 
+// windowFullLocked reports whether we have to wait before sending more data.
+// Data must not overtake our SYN-ACK, as i2pd drops the connection then. So
+// after the data in the SYN-ACK we wait until the peer has acknowledged it.
+// Must be called with s.mu held.
+func (s *StreamConn) windowFullLocked() bool {
+	if s.state == StateSynRcvd {
+		return s.sendSeq != initialSequenceNum
+	}
+	return s.sentPackets != nil && uint32(len(s.sentPackets)) >= s.cwnd
+}
+
 // waitForWindowSpace waits for space in the congestion window before sending.
 // Returns the number of bytes already written (for partial write reporting) and any error.
 // Must be called with s.mu held.
 func (s *StreamConn) waitForWindowSpace(bytesWritten int) error {
-	for s.sendCond != nil && s.sentPackets != nil && uint32(len(s.sentPackets)) >= s.cwnd && !s.closed {
+	for s.sendCond != nil && s.windowFullLocked() && !s.closed {
 		if err := s.checkWriteDeadlineLocked(); err != nil {
 			return err
 		}
@@ -1745,6 +1774,9 @@ func (s *StreamConn) setupWindowWaitTimer() (*time.Timer, chan struct{}) {
 // The ResendDelay field is set to the current RTO in seconds, indicating how long
 // we will wait before retransmitting if no ACK is received.
 func (s *StreamConn) sendDataChunk(chunk []byte) error {
+	if s.state == StateSynRcvd {
+		return s.sendSynAckLocked(chunk)
+	}
 	pkt := &Packet{
 		SendStreamID: s.remoteStreamID,
 		RecvStreamID: s.localStreamID,
@@ -2245,7 +2277,7 @@ func (s *StreamConn) processPacket(pkt *Packet) error {
 	s.lastActivity = time.Now()
 	s.logProcessingPacket(pkt)
 	err := s.dispatchPacketByFlags(pkt)
-	if s.lingering && len(s.sentPackets) == 0 {
+	if s.lingering && !s.closePending && len(s.sentPackets) == 0 {
 		s.setState(StateClosed)
 		s.cleanupConnectionLocked()
 	}
@@ -2274,11 +2306,18 @@ func (s *StreamConn) logProcessingPacket(pkt *Packet) {
 // Note: Order matters! More specific cases first. Plain ACK must be checked before
 // data payload to ensure packets with seq=0 are handled correctly.
 func (s *StreamConn) dispatchPacketByFlags(pkt *Packet) error {
-	if s.state == StateSynRcvd && pkt.Flags&(FlagSYN|FlagRESET|FlagNoACK) == 0 {
+	if s.state == StateSynRcvd && pkt.SendStreamID != 0 && pkt.Flags&(FlagSYN|FlagRESET|FlagNoACK) == 0 {
 		// The peer has our SYN-ACK. It may tell us so with a plain ACK or
 		// with its first data, so the packet is processed as usual below.
 		s.measureHandshakeRTTLocked()
 		s.setState(StateEstablished)
+		if s.closePending {
+			s.closePending = false
+			s.sendCloseIfEstablished()
+		}
+		if s.sendCond != nil {
+			s.sendCond.Broadcast()
+		}
 	}
 
 	switch {
@@ -3229,6 +3268,9 @@ func (s *StreamConn) highestReceivedLocked() uint32 {
 // There is no explicit ACK flag; ackThrough is always valid.
 // Must be called with s.mu held.
 func (s *StreamConn) sendAckLocked() error {
+	if s.state == StateSynRcvd && s.sendSeq == initialSequenceNum {
+		return s.sendSynAckLocked(nil)
+	}
 	pkt := &Packet{
 		SendStreamID:  s.remoteStreamID,
 		RecvStreamID:  s.localStreamID,
@@ -3430,9 +3472,13 @@ func (s *StreamConn) Close() error {
 
 	log.Info("closing connection")
 
-	if s.sendCloseIfEstablished() {
+	switch {
+	case s.state == StateSynRcvd && s.session != nil:
+		s.closePending = true
 		s.lingerLocked()
-	} else {
+	case s.sendCloseIfEstablished():
+		s.lingerLocked()
+	default:
 		s.cleanupConnectionLocked()
 	}
 	return nil

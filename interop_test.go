@@ -251,7 +251,7 @@ func TestDataWithSYN(t *testing.T) {
 	require.Len(t, conn.recvChan, 1)
 	require.NoError(t, conn.processPacket(<-conn.recvChan))
 	assert.Equal(t, StateSynRcvd, conn.state, "the peer has not seen our SYN-ACK yet")
-	require.NoError(t, conn.processPacket(&Packet{RecvStreamID: client.localStreamID, SequenceNum: 2, Payload: []byte("c")}))
+	require.NoError(t, conn.processPacket(&Packet{SendStreamID: conn.localStreamID, RecvStreamID: client.localStreamID, SequenceNum: 2, Payload: []byte("c")}))
 	assert.Equal(t, StateEstablished, conn.state)
 
 	buf := make([]byte, 8)
@@ -350,7 +350,7 @@ func TestHandshakeRTT(t *testing.T) {
 		_, conn := newOfflineConn(t)
 		conn.sendSeq = 1
 		conn.rto = 9 * time.Second
-		conn.handshakeSent = time.Now().Add(-time.Second)
+		conn.handshakeData, conn.handshakeSent = []byte{0}, time.Now().Add(-time.Second)
 		if resent {
 			_ = conn.resendHandshake()
 		}
@@ -406,4 +406,28 @@ func TestResendOncePerRTT(t *testing.T) {
 		conn.handleNACKsLocked([]uint32{5})
 	}
 	assert.Equal(t, 2, conn.sentPackets[5].retryCount, "lost again")
+}
+
+// TestNothingOvertakesSynAck verifies that an accepted connection sends only its
+// SYN-ACK until the peer has acknowledged it. i2pd gives up on a connection if
+// it receives other packets first.
+func TestNothingOvertakesSynAck(t *testing.T) {
+	manager, conn := newOfflineConn(t)
+	conn.setState(StateSynRcvd)
+	assert.False(t, conn.windowFullLocked(), "the first data goes into the SYN-ACK")
+
+	conn.sendSeq = 1
+	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(20*time.Millisecond)))
+	n, err := conn.Write([]byte("x"))
+	assert.Zero(t, n)
+	assert.ErrorContains(t, err, "timeout")
+
+	require.NoError(t, conn.Close())
+	assert.Equal(t, StateSynRcvd, conn.state, "the CLOSE has to wait too")
+	_, known := manager.connections.Load(conn.localStreamID)
+	assert.True(t, known)
+
+	require.NoError(t, conn.processPacket(&Packet{SendStreamID: conn.localStreamID}))
+	assert.NotEqual(t, StateSynRcvd, conn.state)
+	assert.False(t, conn.closePending)
 }
