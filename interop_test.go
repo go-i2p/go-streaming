@@ -1,8 +1,12 @@
 package streaming
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"io"
 	"testing"
@@ -286,4 +290,55 @@ func TestKeepMissingPackets(t *testing.T) {
 
 	require.NoError(t, conn.handleAckLocked(&Packet{AckThrough: 3}))
 	assert.Empty(t, conn.sentPackets)
+}
+
+// TestECDSAPeerSignature verifies packets from destinations with ECDSA keys.
+func TestECDSAPeerSignature(t *testing.T) {
+	tests := []struct {
+		name    string
+		sigType int
+		curve   elliptic.Curve
+		sum     func([]byte) []byte
+	}{
+		{"P-256", SignatureTypeECDSA_SHA256_P256, elliptic.P256(), func(b []byte) []byte { h := sha256.Sum256(b); return h[:] }},
+		{"P-384", SignatureTypeECDSA_SHA384_P384, elliptic.P384(), func(b []byte) []byte { h := sha512.Sum384(b); return h[:] }},
+		{"P-521", SignatureTypeECDSA_SHA512_P521, elliptic.P521(), func(b []byte) []byte { h := sha512.Sum512(b); return h[:] }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key, err := ecdsa.GenerateKey(tt.curve, rand.Reader)
+			require.NoError(t, err)
+			public, err := key.PublicKey.Bytes()
+			require.NoError(t, err)
+			public = public[1:]
+
+			// Encryption key, padding, signing key, KEY certificate.
+			inline := min(len(public), 128)
+			wire := make([]byte, 384-inline)
+			wire = append(wire, public[:inline]...)
+			wire = append(wire, 5, 0, byte(4+len(public)-inline), 0, byte(tt.sigType), 0, 0)
+			wire = append(wire, public[inline:]...)
+
+			manager, conn := newOfflineConn(t)
+			conn.dest, err = go_i2cp.NewDestinationFromMessage(go_i2cp.NewStream(wire), go_i2cp.NewCrypto())
+			require.NoError(t, err)
+
+			pkt := &Packet{SendStreamID: conn.localStreamID, SequenceNum: 1, Flags: FlagCLOSE | FlagFromIncluded | FlagSignatureIncluded, FromDestination: conn.dest}
+			size := len(public)
+			pkt.Signature = make([]byte, size)
+			data, err := pkt.Marshal()
+			require.NoError(t, err)
+			r, s, err := ecdsa.Sign(rand.Reader, key, tt.sum(data))
+			require.NoError(t, err)
+			r.FillBytes(pkt.Signature[:size/2])
+			s.FillBytes(pkt.Signature[size/2:])
+
+			got, err := receive(t, manager, conn, pkt)
+			require.NoError(t, err)
+			assert.NoError(t, conn.verifyPeerSignatureLocked(got, "CLOSE"))
+
+			got.raw[8] ^= 1
+			assert.Error(t, conn.verifyPeerSignatureLocked(got, "CLOSE"))
+		})
+	}
 }

@@ -2,9 +2,14 @@ package streaming
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"fmt"
+	"math/big"
 	"time"
 
 	go_i2cp "github.com/go-i2p/go-i2cp"
@@ -124,23 +129,76 @@ func VerifyPacketSignature(pkt *Packet, crypto *go_i2cp.Crypto) error {
 	if err != nil {
 		return err
 	}
-	if !pkt.FromDestination.VerifySignature(data, pkt.Signature) {
+	if !verifyDestinationSignature(pkt.FromDestination, data, pkt.Signature) {
 		return fmt.Errorf("signature verification failed: invalid signature")
 	}
 	return nil
 }
 
+// verifyDestinationSignature verifies a signature with the signing key of a
+// destination. Our own keys are always Ed25519, but older destinations that
+// are still in use have ECDSA keys.
+func verifyDestinationSignature(dest *go_i2cp.Destination, data, signature []byte) bool {
+	sigType := getSignatureTypeFromDestination(dest)
+	if sigType == SignatureTypeEd25519 {
+		return dest.VerifySignature(data, signature)
+	}
+
+	wire, keyLen := serializeDestination(dest), getPublicKeyLength(uint16(sigType))
+	if wire == nil {
+		return false
+	}
+	// The signing key is at the end of the 128 bytes after the encryption key.
+	// What doesn't fit there follows the two key types in the certificate.
+	const keyEnd, excessStart = 384, 391
+	key := bytes.Clone(wire[keyEnd-min(keyLen, 128) : keyEnd])
+	if excess := keyLen - len(key); excess > 0 {
+		if len(wire) < excessStart+excess {
+			return false
+		}
+		key = append(key, wire[excessStart:excessStart+excess]...)
+	}
+	return verifySignature(sigType, key, data, signature)
+}
+
+// verifySignature verifies a signature with a public key as sent on the wire.
+func verifySignature(sigType int, key, data, signature []byte) bool {
+	var curve elliptic.Curve
+	var digest []byte
+	switch sigType {
+	case SignatureTypeEd25519:
+		return len(key) == ed25519.PublicKeySize && ed25519.Verify(key, data, signature)
+	case SignatureTypeECDSA_SHA256_P256:
+		sum := sha256.Sum256(data)
+		curve, digest = elliptic.P256(), sum[:]
+	case SignatureTypeECDSA_SHA384_P384:
+		sum := sha512.Sum384(data)
+		curve, digest = elliptic.P384(), sum[:]
+	case SignatureTypeECDSA_SHA512_P521:
+		sum := sha512.Sum512(data)
+		curve, digest = elliptic.P521(), sum[:]
+	default:
+		log.WithField("sigType", sigType).Warn("unsupported signature type")
+		return false
+	}
+
+	public, err := ecdsa.ParseUncompressedPublicKey(curve, append([]byte{4}, key...))
+	if err != nil {
+		return false
+	}
+	half := len(signature) / 2
+	r, s := new(big.Int).SetBytes(signature[:half]), new(big.Int).SetBytes(signature[half:])
+	return ecdsa.Verify(public, digest, r, s)
+}
+
 // verifyTransientSignature verifies a packet's signature with a transient key.
 // The caller must have verified the offline signature the key came with.
 func verifyTransientSignature(pkt *Packet, offsig *OfflineSig) error {
-	if offsig.TransientSigType != SignatureTypeEd25519 {
-		return fmt.Errorf("unsupported transient signature type %d", offsig.TransientSigType)
-	}
 	data, err := signedData(pkt)
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(offsig.TransientPublicKey, data, pkt.Signature) {
+	if !verifySignature(int(offsig.TransientSigType), offsig.TransientPublicKey, data, pkt.Signature) {
 		return fmt.Errorf("signature verification failed: invalid transient signature")
 	}
 	return nil
