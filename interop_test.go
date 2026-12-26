@@ -1,6 +1,8 @@
 package streaming
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"testing"
 
 	go_i2cp "github.com/go-i2p/go-i2cp"
@@ -83,4 +85,22 @@ func TestInitialSequenceNumber(t *testing.T) {
 	assert.Zero(t, synAck.SequenceNum)
 	assert.Zero(t, synAck.AckThrough)
 	assert.Equal(t, conn.localStreamID, synAck.SendStreamID)
+}
+
+// TestReplayPreventionHash verifies that a SYN names the peer by the hash of
+// its destination as sent on the wire.
+func TestReplayPreventionHash(t *testing.T) {
+	_, conn := newOfflineConn(t)
+
+	wire := go_i2cp.NewStream(nil)
+	require.NoError(t, conn.dest.WriteToMessage(wire))
+	want := sha256.Sum256(wire.Bytes())
+
+	nacks, err := conn.generateReplayPreventionNACKs()
+	require.NoError(t, err)
+	got := make([]byte, 0, len(want))
+	for _, nack := range nacks {
+		got = binary.BigEndian.AppendUint32(got, nack)
+	}
+	assert.Equal(t, want[:], got)
 }

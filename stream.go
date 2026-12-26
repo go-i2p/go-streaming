@@ -14,7 +14,6 @@ package streaming
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -76,14 +75,7 @@ func hashDestination(dest *go_i2cp.Destination) ([]byte, error) {
 		return nil, fmt.Errorf("destination is nil")
 	}
 
-	// Serialize the destination to bytes
-	stream := go_i2cp.NewStream(make([]byte, 0, 512))
-	if err := dest.WriteToStream(stream); err != nil {
-		return nil, fmt.Errorf("serialize destination: %w", err)
-	}
-
-	// Hash the serialized destination
-	hash := sha256.Sum256(stream.Bytes())
+	hash := dest.Hash()
 	return hash[:], nil
 }
 
