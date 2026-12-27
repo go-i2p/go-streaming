@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-i2p/crypto/dsa"
 	go_i2cp "github.com/go-i2p/go-i2cp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -445,4 +446,22 @@ func TestTimeoutResendsOldest(t *testing.T) {
 	for seq, info := range conn.sentPackets {
 		assert.Equal(t, seq < 10+maxTimeoutResends, info.retryCount == 1, "packet %d", seq)
 	}
+}
+
+// TestDSAPeerSignature verifies packets from destinations with DSA keys.
+func TestDSAPeerSignature(t *testing.T) {
+	key, err := dsa.DSAPrivateKey{}.Generate()
+	require.NoError(t, err)
+	public, err := key.Public()
+	require.NoError(t, err)
+	signer, err := key.NewSigner()
+	require.NoError(t, err)
+
+	data := []byte("packet")
+	signature, err := signer.Sign(data)
+	require.NoError(t, err)
+	assert.True(t, verifySignature(SignatureTypeDSA_SHA1, public.Bytes(), data, signature))
+	assert.False(t, verifySignature(SignatureTypeDSA_SHA1, public.Bytes(), []byte("other"), signature))
+	assert.False(t, verifySignature(SignatureTypeDSA_SHA1, public.Bytes(), data, signature[:39]))
+	assert.False(t, verifySignature(SignatureTypeDSA_SHA1, make([]byte, 128), data, signature))
 }

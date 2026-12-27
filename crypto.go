@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"time"
 
+	"github.com/go-i2p/crypto/dsa"
 	go_i2cp "github.com/go-i2p/go-i2cp"
 )
 
@@ -137,7 +138,7 @@ func VerifyPacketSignature(pkt *Packet, crypto *go_i2cp.Crypto) error {
 
 // verifyDestinationSignature verifies a signature with the signing key of a
 // destination. Our own keys are always Ed25519, but older destinations that
-// are still in use have ECDSA keys.
+// are still in use have ECDSA or DSA keys.
 func verifyDestinationSignature(dest *go_i2cp.Destination, data, signature []byte) bool {
 	sigType := getSignatureTypeFromDestination(dest)
 	if sigType == SignatureTypeEd25519 {
@@ -168,6 +169,9 @@ func verifySignature(sigType int, key, data, signature []byte) bool {
 	switch sigType {
 	case SignatureTypeEd25519:
 		return len(key) == ed25519.PublicKeySize && ed25519.Verify(key, data, signature)
+	case SignatureTypeDSA_SHA1:
+		public, err := dsa.NewDSAPublicKey(key)
+		return err == nil && public.Verify(data, signature) == nil
 	case SignatureTypeECDSA_SHA256_P256:
 		sum := sha256.Sum256(data)
 		curve, digest = elliptic.P256(), sum[:]
