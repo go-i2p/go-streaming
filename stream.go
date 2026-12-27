@@ -951,7 +951,7 @@ func (s *StreamConn) getNegotiatedMTU() uint16 {
 //
 // Parameters:
 //   - session: Active I2CP session for sending/receiving messages
-//   - localPort: Port to listen on (0 for automatic)
+//   - localPort: Port to listen on (0 for every port without its own listener)
 //
 // Returns a listener ready to accept connections.
 //
@@ -1190,6 +1190,15 @@ func (l *StreamListener) createIncomingConnection(synPkt *Packet, remotePort uin
 	return conn, nil
 }
 
+// connectionPort returns our port of a new connection. A listener on port 0
+// answers from the port that the peer dialed.
+func (l *StreamListener) connectionPort(synPkt *Packet) uint16 {
+	if l.localPort == 0 {
+		return synPkt.destPort
+	}
+	return l.localPort
+}
+
 // initConnectionState creates a new StreamConn with initialized state from handshake parameters.
 func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, peerDest *go_i2cp.Destination, isn, localStreamID uint32, recvBuf *RecvBuffer) *StreamConn {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1198,7 +1207,7 @@ func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, 
 		limiter:           l.limiter,
 		session:           l.session,
 		dest:              peerDest,
-		localPort:         l.localPort,
+		localPort:         l.connectionPort(synPkt),
 		remotePort:        remotePort,
 		localStreamID:     localStreamID,
 		remoteStreamID:    synPkt.RecvStreamID,
@@ -1382,7 +1391,7 @@ func (l *StreamListener) validateIncomingSYN(synPkt *Packet, remoteDest *go_i2cp
 // finalizeIncomingConnection registers the connection, sends SYN-ACK, and starts the receive loop.
 func (l *StreamListener) finalizeIncomingConnection(conn *StreamConn, remotePort uint16) error {
 	if l.manager != nil {
-		l.manager.RegisterConnection(l.localPort, remotePort, conn.dest, conn)
+		l.manager.RegisterConnection(conn.localPort, remotePort, conn.dest, conn)
 	}
 
 	if err := conn.sendSynAck(); err != nil {

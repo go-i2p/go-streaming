@@ -819,10 +819,21 @@ func (sm *StreamManager) SetAccessListMode(mode AccessListMode) {
 	sm.accessFilter.SetConfig(config)
 }
 
+// listenerFor returns the listener for a port, or nil. A listener on port 0
+// gets the connections to every port that has no listener of its own.
+func (sm *StreamManager) listenerFor(port uint16) *StreamListener {
+	for _, p := range []uint16{port, 0} {
+		if v, ok := sm.listeners.Load(p); ok {
+			return v.(*StreamListener)
+		}
+	}
+	return nil
+}
+
 // handleSynPacket handles a SYN packet by routing to a listener or sending RESET.
 func (sm *StreamManager) handleSynPacket(pkt *Packet, incoming *incomingPacket) {
-	if listenerIface, ok := sm.listeners.Load(incoming.destPort); ok {
-		listener := listenerIface.(*StreamListener)
+	if listener := sm.listenerFor(incoming.destPort); listener != nil {
+		pkt.destPort = incoming.destPort
 		listener.handleIncomingSYN(pkt, incoming.srcPort, incoming.srcDest)
 		return
 	}
