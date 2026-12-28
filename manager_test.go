@@ -638,3 +638,17 @@ func TestStreamManager_FromSessionMessageRouting(t *testing.T) {
 		t.Fatal("packet not delivered to connection")
 	}
 }
+
+// TestStreamManager_LookupAnswerBeforeTracking verifies that an answer isn't lost
+// when it arrives before the lookup waits for it.
+func TestStreamManager_LookupAnswerBeforeTracking(t *testing.T) {
+	manager := newStreamManagerBase(go_i2cp.NewClient(&go_i2cp.ClientCallBacks{}))
+
+	manager.handleDestinationResult(nil, 7, "example.i2p", &go_i2cp.Destination{})
+
+	select {
+	case <-manager.lookupResultFor(7).ready:
+	default:
+		t.Error("answer was lost")
+	}
+}

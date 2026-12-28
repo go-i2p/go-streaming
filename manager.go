@@ -340,19 +340,14 @@ func (sm *StreamManager) UnregisterListener(port uint16) {
 // LookupDestination performs a destination lookup and waits for the result.
 // This is a convenience method that handles the request tracking and result retrieval.
 func (sm *StreamManager) LookupDestination(ctx context.Context, hostname string) (*go_i2cp.Destination, error) {
-	// Register result tracker
-	result := &lookupResult{
-		ready: make(chan struct{}),
-	}
-
 	// Initiate lookup
 	requestID, err := sm.client.DestinationLookup(ctx, sm.session, hostname)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initiate lookup: %w", err)
 	}
 
-	// Store the result tracker
-	sm.lookupResults.Store(requestID, result)
+	// The answer may have arrived already
+	result := sm.lookupResultFor(requestID)
 	defer sm.lookupResults.Delete(requestID)
 
 	// Wait for result
@@ -515,12 +510,17 @@ func (sm *StreamManager) handleDestinationResult(
 	}
 
 	// Store the lookup result
-	if result, ok := sm.lookupResults.Load(requestId); ok {
-		lr := result.(*lookupResult)
-		lr.address = address
-		lr.dest = dest
-		close(lr.ready)
-	}
+	lr := sm.lookupResultFor(requestId)
+	lr.address = address
+	lr.dest = dest
+	close(lr.ready)
+}
+
+// lookupResultFor returns the result tracker of a lookup, and creates it if the
+// other side, the request or its answer, did not do so yet.
+func (sm *StreamManager) lookupResultFor(requestID uint32) *lookupResult {
+	result, _ := sm.lookupResults.LoadOrStore(requestID, &lookupResult{ready: make(chan struct{})})
+	return result.(*lookupResult)
 }
 
 // handleMessageStatus tracks message delivery status.
