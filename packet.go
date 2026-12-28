@@ -120,6 +120,8 @@ type Packet struct {
 
 	// Payload
 	Payload []byte
+
+	destPort uint16 // Port the packet was sent to, not part of the packet
 }
 
 // Marshal serializes a Packet to bytes per I2P streaming protocol format.

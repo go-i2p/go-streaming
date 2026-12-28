@@ -1021,7 +1021,7 @@ func (s *StreamConn) getNegotiatedMTU() uint16 {
 //
 // Parameters:
 //   - session: Active I2CP session for sending/receiving messages
-//   - localPort: Port to listen on (0 for automatic)
+//   - localPort: Port to listen on (0 for every port without its own listener)
 //
 // Returns a listener ready to accept connections.
 //
@@ -1256,6 +1256,15 @@ func (l *StreamListener) createIncomingConnection(synPkt *Packet, remotePort uin
 		return nil, err
 	}
 	return conn, nil
+}
+
+// connectionPort returns our port of a new connection. A listener on port 0
+// answers from the port that the peer dialed.
+func (l *StreamListener) connectionPort(synPkt *Packet) uint16 {
+	if l.localPort == 0 {
+		return synPkt.destPort
+	}
+	return l.localPort
 }
 
 // initConnectionState creates a new StreamConn with initialized state from handshake parameters.

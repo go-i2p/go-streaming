@@ -334,19 +334,14 @@ func (sm *StreamManager) UnregisterListener(port uint16) {
 // LookupDestination performs a destination lookup and waits for the result.
 // This is a convenience method that handles the request tracking and result retrieval.
 func (sm *StreamManager) LookupDestination(ctx context.Context, hostname string) (*go_i2cp.Destination, error) {
-	// Register result tracker
-	result := &lookupResult{
-		ready: make(chan struct{}),
-	}
-
 	// Initiate lookup
 	requestID, err := sm.client.DestinationLookup(ctx, sm.session, hostname)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initiate lookup: %w", err)
 	}
 
-	// Store the result tracker
-	sm.lookupResults.Store(requestID, result)
+	// The answer may have arrived already
+	result := sm.lookupResultFor(requestID)
 	defer sm.lookupResults.Delete(requestID)
 
 	// Wait for result
@@ -509,12 +504,17 @@ func (sm *StreamManager) handleDestinationResult(
 	}
 
 	// Store the lookup result
-	if result, ok := sm.lookupResults.Load(requestId); ok {
-		lr := result.(*lookupResult)
-		lr.address = address
-		lr.dest = dest
-		close(lr.ready)
-	}
+	lr := sm.lookupResultFor(requestId)
+	lr.address = address
+	lr.dest = dest
+	close(lr.ready)
+}
+
+// lookupResultFor returns the result tracker of a lookup, and creates it if the
+// other side, the request or its answer, did not do so yet.
+func (sm *StreamManager) lookupResultFor(requestID uint32) *lookupResult {
+	result, _ := sm.lookupResults.LoadOrStore(requestID, &lookupResult{ready: make(chan struct{})})
+	return result.(*lookupResult)
 }
 
 // handleMessageStatus tracks message delivery status.
@@ -812,10 +812,21 @@ func (sm *StreamManager) SetAccessListMode(mode AccessListMode) {
 	sm.accessFilter.SetConfig(config)
 }
 
+// listenerFor returns the listener for a port, or nil. A listener on port 0
+// gets the connections to every port that has no listener of its own.
+func (sm *StreamManager) listenerFor(port uint16) *StreamListener {
+	for _, p := range []uint16{port, 0} {
+		if v, ok := sm.listeners.Load(p); ok {
+			return v.(*StreamListener)
+		}
+	}
+	return nil
+}
+
 // handleSynPacket handles a SYN packet by routing to a listener or sending RESET.
 func (sm *StreamManager) handleSynPacket(pkt *Packet, incoming *incomingPacket) {
-	if listenerIface, ok := sm.listeners.Load(incoming.destPort); ok {
-		listener := listenerIface.(*StreamListener)
+	if listener := sm.listenerFor(incoming.destPort); listener != nil {
+		pkt.destPort = incoming.destPort
 		listener.handleIncomingSYN(pkt, incoming.srcPort, incoming.srcDest)
 		return
 	}
