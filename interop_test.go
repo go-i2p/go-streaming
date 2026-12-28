@@ -162,8 +162,10 @@ func TestPeerSignatureWithOfflineKey(t *testing.T) {
 		pkt.Signature = ed25519.Sign(private, data)
 	}
 
-	synAck := &Packet{SendStreamID: conn.localStreamID, RecvStreamID: 9, OfflineSignature: offsig,
-		Flags: FlagSYN | FlagFromIncluded | FlagSignatureIncluded | FlagOfflineSignature}
+	synAck := &Packet{
+		SendStreamID: conn.localStreamID, RecvStreamID: 9, OfflineSignature: offsig,
+		Flags: FlagSYN | FlagFromIncluded | FlagSignatureIncluded | FlagOfflineSignature,
+	}
 	sign(synAck)
 	got, err := receive(t, manager, conn, synAck)
 	require.NoError(t, err)
