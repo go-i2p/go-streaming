@@ -192,10 +192,10 @@ func TestMultipleTimeouts(t *testing.T) {
 	err := s.checkRetransmissions()
 	require.NoError(t, err)
 
-	// Verify all packets were marked for retransmission
+	// Verify the oldest half was marked for retransmission
 	assert.Equal(t, 1, s.sentPackets[5].retryCount)
 	assert.Equal(t, 1, s.sentPackets[6].retryCount)
-	assert.Equal(t, 1, s.sentPackets[7].retryCount)
+	assert.Equal(t, 0, s.sentPackets[7].retryCount)
 
 	// Verify RTO was doubled (only once even with multiple timeouts)
 	assert.Equal(t, 100*time.Millisecond, s.rto)
@@ -277,6 +277,7 @@ func TestRetransmissionWithPartialFailure(t *testing.T) {
 	// Check retransmissions - should not return error even if retransmits fail
 	err := s.checkRetransmissions()
 	require.NoError(t, err, "Should continue even if individual retransmissions fail")
+	require.NoError(t, s.checkRetransmissions(), "the second packet is resent next")
 
 	// Verify both packets had retry counts incremented
 	assert.Equal(t, 1, s.sentPackets[5].retryCount)

@@ -117,8 +117,8 @@ func TestStreamManager_ConnectionRegistration(t *testing.T) {
 
 	// Create data packet for this connection
 	dataPkt := &Packet{
-		SendStreamID: uint32(remotePort),
-		RecvStreamID: uint32(localPort),
+		SendStreamID: uint32(localPort),
+		RecvStreamID: uint32(remotePort),
 		SequenceNum:  100,
 		AckThrough:   0,
 		Flags:        0, // No flags needed - ackThrough always valid per spec
@@ -611,8 +611,8 @@ func TestStreamManager_FromSessionMessageRouting(t *testing.T) {
 
 	// Create and send a test packet through the callback
 	dataPkt := &Packet{
-		SendStreamID: uint32(remotePort),
-		RecvStreamID: uint32(localPort),
+		SendStreamID: uint32(localPort),
+		RecvStreamID: uint32(remotePort),
 		SequenceNum:  200,
 		AckThrough:   0,
 		Flags:        0,

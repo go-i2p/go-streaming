@@ -14,11 +14,11 @@ package streaming
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -76,14 +76,7 @@ func hashDestination(dest *go_i2cp.Destination) ([]byte, error) {
 		return nil, fmt.Errorf("destination is nil")
 	}
 
-	// Serialize the destination to bytes
-	stream := go_i2cp.NewStream(make([]byte, 0, 512))
-	if err := dest.WriteToStream(stream); err != nil {
-		return nil, fmt.Errorf("serialize destination: %w", err)
-	}
-
-	// Hash the serialized destination
-	hash := sha256.Sum256(stream.Bytes())
+	hash := dest.Hash()
 	return hash[:], nil
 }
 
@@ -219,13 +212,30 @@ type StreamConn struct {
 	session *go_i2cp.Session
 	dest    *go_i2cp.Destination
 
+	peerOfflineSig *OfflineSig // From the peer's SYN or SYN-ACK, nil if it has none
+
+	handshakeData []byte    // The SYN or SYN-ACK we sent, to send it again if it is lost
+	handshakeSent time.Time // When we sent it, zero if we had to send it again
+
+	earlyPackets []*Packet // Packets that arrived before the SYN-ACK
+
+	closeReceived bool   // The peer sent a CLOSE
+	closeSeq      uint32 // Its sequence number, everything before it must be read first
+
+	windowReducedAt time.Time // Last time the window was reduced because of a loss
+
+	lingering    bool        // Closed by us, but the peer doesn't have everything yet
+	closePending bool        // Closed by us before the handshake was done, CLOSE is sent after it
+	lingerTimer  *time.Timer // Gives up on a peer that never answers
+
 	// Port numbers for multiplexing (future feature)
 	localPort  uint16
 	remotePort uint16
 
 	// Stream IDs per I2P streaming spec (random, non-zero)
+	// The peer puts localStreamID in SendStreamID, we put remoteStreamID there.
 	localStreamID  uint32 // Our random stream ID
-	remoteStreamID uint32 // Peer's stream ID (extracted from SYN-ACK)
+	remoteStreamID uint32 // Peer's stream ID (RecvStreamID of its SYN or SYN-ACK)
 
 	// Sequence tracking per I2P streaming spec
 	sendSeq    uint32 // Our current sequence number (increments by 1 per packet)
@@ -343,12 +353,34 @@ const (
 	// Per I2P streaming spec, start with 6 packets if no control block data available.
 	DefaultWindowSize = 6
 
+	// initialSequenceNum is the sequence number of the SYN and the SYN-ACK.
+	// Peers expect 0 and take the packets for something else otherwise.
+	initialSequenceNum = 0
+
 	// MaxWindowSize is the maximum window size in packets.
 	// Per I2P streaming spec, maximum is 128 packets.
 	MaxWindowSize = 128
 
+	// recvBufferSize holds a full window, so that a fast peer isn't choked
+	// while the reader catches up.
+	recvBufferSize = MaxWindowSize * ECIESMTU
+
 	// DefaultConnectTimeout is the default timeout for Dial operations.
 	DefaultConnectTimeout = 60 * time.Second
+
+	// synResendDelay is how long to wait for a SYN-ACK before the SYN is sent
+	// again. It doubles each time.
+	synResendDelay = 3 * time.Second
+
+	// lingerTimeout is how long a closed connection is kept for a peer that
+	// doesn't have everything we sent. Java I2P waits this long too.
+	lingerTimeout = 5 * time.Minute
+
+	// maxTimeoutResends is how many packets are resent at once after a timeout.
+	maxTimeoutResends = 16
+
+	// synAckDelay is how long a SYN-ACK waits for data to take along.
+	synAckDelay = 100 * time.Millisecond
 
 	// DefaultHandshakeTimeout is the timeout for waiting for SYN-ACK response.
 	DefaultHandshakeTimeout = 30 * time.Second
@@ -399,7 +431,7 @@ const (
 
 // Dial initiates a connection to the specified I2P destination.
 // This implements the client side of the three-way handshake:
-//  1. Send SYN packet with our MTU and random ISN
+//  1. Send SYN packet with our MTU
 //  2. Wait for SYN-ACK response
 //  3. Send ACK to complete handshake
 //
@@ -475,26 +507,10 @@ func validateConnectionParams(session *go_i2cp.Session, dest *go_i2cp.Destinatio
 	return nil
 }
 
-// generateConnectionIdentifiers creates the initial sequence number and stream ID.
-// Returns ISN, localStreamID, and any error.
-func generateConnectionIdentifiers() (uint32, uint32, error) {
-	isn, err := generateISN()
-	if err != nil {
-		return 0, 0, fmt.Errorf("generate ISN: %w", err)
-	}
-
-	localStreamID, err := generateISN()
-	if err != nil {
-		return 0, 0, fmt.Errorf("generate stream ID: %w", err)
-	}
-
-	return isn, localStreamID, nil
-}
-
 // initializeStreamConn creates and initializes a StreamConn with the given parameters.
 // Sets up all fields, buffers, channels, and condition variables.
 func initializeStreamConn(session *go_i2cp.Session, manager *StreamManager, dest *go_i2cp.Destination,
-	localPort, remotePort uint16, mtu int, isn, localStreamID uint32, recvBuf *RecvBuffer,
+	localPort, remotePort uint16, mtu int, localStreamID uint32, recvBuf *RecvBuffer,
 	ctx context.Context, cancel context.CancelFunc,
 ) *StreamConn {
 	conn := &StreamConn{
@@ -505,7 +521,7 @@ func initializeStreamConn(session *go_i2cp.Session, manager *StreamManager, dest
 		remotePort:        remotePort,
 		localStreamID:     localStreamID,
 		remoteStreamID:    0, // Will be set from SYN-ACK
-		sendSeq:           isn,
+		sendSeq:           initialSequenceNum,
 		recvSeq:           0,                 // Will be set from SYN-ACK
 		windowSize:        DefaultWindowSize, // Per spec: initial window is 6 packets
 		cwnd:              DefaultWindowSize, // Congestion window starts at 6
@@ -513,7 +529,7 @@ func initializeStreamConn(session *go_i2cp.Session, manager *StreamManager, dest
 		rtt:               8 * time.Second,   // Initial RTT estimate
 		rto:               9 * time.Second,   // Initial RTO per spec
 		recvBuf:           recvBuf,
-		recvChan:          make(chan *Packet, 32), // Buffer for incoming packets
+		recvChan:          make(chan *Packet, 2*MaxWindowSize), // Buffer for incoming packets
 		errChan:           make(chan error, 1),
 		ctx:               ctx,
 		cancel:            cancel,
@@ -539,12 +555,12 @@ func createConnectionStruct(session *go_i2cp.Session, manager *StreamManager, de
 		return nil, err
 	}
 
-	isn, localStreamID, err := generateConnectionIdentifiers()
+	localStreamID, err := generateStreamID()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("generate stream ID: %w", err)
 	}
 
-	recvBuf, err := NewBuffer(64 * 1024) // 64KB receive buffer
+	recvBuf, err := NewBuffer(recvBufferSize)
 	if err != nil {
 		return nil, fmt.Errorf("create receive buffer: %w", err)
 	}
@@ -552,7 +568,7 @@ func createConnectionStruct(session *go_i2cp.Session, manager *StreamManager, de
 	ctx, cancel := context.WithCancel(context.Background())
 
 	conn := initializeStreamConn(session, manager, dest, localPort, remotePort, mtu,
-		isn, localStreamID, recvBuf, ctx, cancel)
+		localStreamID, recvBuf, ctx, cancel)
 
 	// Apply TCB cache data if available (RFC 2140 control block sharing)
 	if manager != nil && manager.tcbCache != nil {
@@ -576,7 +592,6 @@ func createConnectionStruct(session *go_i2cp.Session, manager *StreamManager, de
 	log.WithFields(map[string]interface{}{
 		"localPort":  localPort,
 		"remotePort": remotePort,
-		"isn":        isn,
 		"mtu":        mtu,
 	}).Info("initiating connection")
 
@@ -594,10 +609,26 @@ func performHandshake(conn *StreamConn, timeout time.Duration) error {
 		return err
 	}
 
-	conn.setState(StateEstablished)
+	conn.finishHandshake()
 	startConnectionGoroutines(conn)
 	logConnectionEstablished(conn)
 	return nil
+}
+
+// finishHandshake marks the connection as established and processes what the
+// peer sent with or before its SYN-ACK.
+func (s *StreamConn) finishHandshake() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.setState(StateEstablished)
+	for _, pkt := range s.earlyPackets {
+		if err := s.dispatchPacketByFlags(pkt); err != nil {
+			log.WithError(err).WithField("seq", pkt.SequenceNum).Warn("failed to process packet")
+		}
+	}
+	s.earlyPackets = nil
+	s.finishCloseLocked()
 }
 
 // completeHandshake waits for SYN-ACK and sends final ACK.
@@ -713,13 +744,35 @@ func (s *StreamConn) signAndSendPacket(pkt *Packet) error {
 	if err != nil {
 		return fmt.Errorf("marshal SYN: %w", err)
 	}
+	s.handshakeData, s.handshakeSent = data, time.Now()
 
-	stream := go_i2cp.NewStream(data)
-	if err := s.session.SendMessage(s.dest, 6, s.localPort, s.remotePort, stream, 0); err != nil {
+	if err := s.sendViaI2CP(data); err != nil {
 		return fmt.Errorf("send SYN message: %w", err)
 	}
 
 	return nil
+}
+
+// resendHandshake sends our SYN or SYN-ACK again.
+func (s *StreamConn) resendHandshake() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handshakeData == nil {
+		return nil // not sent yet
+	}
+	s.handshakeSent = time.Time{}
+	return s.sendViaI2CP(s.handshakeData)
+}
+
+// measureHandshakeRTTLocked takes the first RTT sample from the handshake, so
+// that lost data isn't resent only after the long initial RTO. There is no
+// sample if the packet was sent twice, as it is unknown which one was answered.
+// Must be called with s.mu held.
+func (s *StreamConn) measureHandshakeRTTLocked() {
+	if !s.handshakeSent.IsZero() {
+		s.updateRTTEstimate(time.Since(s.handshakeSent))
+		s.calculateRTO()
+	}
 }
 
 // logSYNSent logs the SYN packet details.
@@ -737,18 +790,37 @@ func (s *StreamConn) logSYNSent(pkt *Packet, nackCount int) {
 
 // waitForSynAck polls for incoming SYN-ACK packet.
 // Reads from recvChan which is populated by handleIncomingPacket.
+// Sends the SYN again, at growing intervals, as either packet may get lost.
 func (s *StreamConn) waitForSynAck(ctx context.Context) (*Packet, error) {
 	log.Debug("waiting for SYN-ACK")
 
+	delay := synResendDelay
+	resend := time.NewTimer(delay)
+	defer resend.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("timeout waiting for SYN-ACK: %w", ctx.Err())
+		case <-resend.C:
+			log.WithField("after", delay).Debug("no SYN-ACK yet, sending SYN again")
+			if err := s.resendHandshake(); err != nil {
+				return nil, fmt.Errorf("resend SYN: %w", err)
+			}
+			delay *= 2
+			resend.Reset(delay)
 		case pkt := <-s.recvChan:
-			if s.isSynAckPacket(pkt) {
+			if !s.isSynAckPacket(pkt) {
+				if len(s.earlyPackets) < MaxWindowSize {
+					s.earlyPackets = append(s.earlyPackets, pkt)
+				}
+				continue
+			}
+			s.mu.Lock()
+			err := s.verifyPeerSignatureLocked(pkt, "SYN-ACK")
+			s.mu.Unlock()
+			if err == nil {
 				return pkt, nil
 			}
-			s.logIgnoredPacket(pkt)
 		}
 	}
 }
@@ -768,17 +840,11 @@ func (s *StreamConn) isSynAckPacket(pkt *Packet) bool {
 	return false
 }
 
-// logIgnoredPacket logs when a non-SYN-ACK packet is received during handshake.
-func (s *StreamConn) logIgnoredPacket(pkt *Packet) {
-	log.WithField("flags", pkt.Flags).Debug("received non-SYN-ACK packet while waiting, ignoring")
-}
-
 // processSynAck validates and extracts information from SYN-ACK packet.
 // Sets remote sequence number, negotiates MTU, and initializes ackThrough.
 //
 // Per I2P streaming spec (Setup section), validates:
 //   - AckThrough acknowledges our SYN (must equal our sendSeq)
-//   - Remote sequence number (peer's ISN) is valid
 //
 // Returns error if validation fails, which indicates a potentially malicious
 // or malformed SYN-ACK that should not be processed.
@@ -792,16 +858,32 @@ func (s *StreamConn) processSynAck(pkt *Packet) error {
 		return err
 	}
 
-	// Validate the remote's sequence number (their ISN)
-	// This provides additional security by detecting anomalous values
-	s.validateRemoteSequenceNum(pkt)
-
 	s.recvSeq = pkt.SequenceNum + 1
-	s.remoteStreamID = pkt.SendStreamID
+	s.remoteStreamID = pkt.RecvStreamID
+	s.peerOfflineSig = pkt.OfflineSignature
 	s.ackThrough = pkt.AckThrough
 	s.extractRemoteMTUFromSynAck(pkt)
 	s.extractRemoteProfileFromSynAck(pkt)
+	s.measureHandshakeRTTLocked()
 	s.logSynAckProcessed(pkt)
+	return s.takeHandshakeDataLocked(pkt)
+}
+
+// takeHandshakeDataLocked keeps the data and the CLOSE a peer may send along
+// with its SYN or SYN-ACK.
+// Must be called with s.mu held.
+func (s *StreamConn) takeHandshakeDataLocked(pkt *Packet) error {
+	if pkt.Flags&FlagCLOSE != 0 {
+		s.closeReceived, s.closeSeq = true, pkt.SequenceNum
+	}
+	if len(pkt.Payload) == 0 {
+		return nil
+	}
+	n, err := s.recvBuf.Write(pkt.Payload)
+	if err != nil {
+		return fmt.Errorf("buffer handshake data: %w", err)
+	}
+	s.totalBytesReceived += uint64(n)
 	return nil
 }
 
@@ -821,18 +903,6 @@ func (s *StreamConn) validateSynAckAckThrough(pkt *Packet) error {
 		return fmt.Errorf("invalid SYN-ACK: expected AckThrough=%d, got %d", expectedAck, pkt.AckThrough)
 	}
 	return nil
-}
-
-// validateRemoteSequenceNum checks if the peer's ISN is reasonable.
-// While any 32-bit value is technically valid, a sequence number of 0
-// is statistically unlikely (1 in 2^32) for a legitimate random ISN.
-// We log a warning but don't reject, as 0 is technically possible.
-func (s *StreamConn) validateRemoteSequenceNum(pkt *Packet) {
-	if pkt.SequenceNum == 0 {
-		// Sequence 0 is unusual for a randomly generated ISN (1 in 2^32 chance)
-		// but technically valid, so we warn but don't reject
-		log.WithField("remoteStreamID", pkt.SendStreamID).Warn("SYN-ACK has sequence number 0; unusual for random ISN but accepting")
-	}
 }
 
 // extractRemoteMTUFromSynAck extracts and negotiates MTU from the SYN-ACK packet.
@@ -886,11 +956,11 @@ func (s *StreamConn) sendACK() error {
 	// The ackThrough field is always valid (unless NO_ACK is set on initial SYN).
 	// A plain ACK packet has sequenceNum=0 and no SYN flag.
 	pkt := &Packet{
-		SendStreamID: s.localStreamID,  // Our stream ID
-		RecvStreamID: s.remoteStreamID, // Peer's stream ID
-		SequenceNum:  0,                // seq=0 without SYN = plain ACK per spec
-		AckThrough:   s.recvSeq - 1,    // ACK the SYN-ACK
-		Flags:        0,                // No flags needed for plain ACK
+		SendStreamID: s.remoteStreamID,
+		RecvStreamID: s.localStreamID,
+		SequenceNum:  0,             // seq=0 without SYN = plain ACK per spec
+		AckThrough:   s.recvSeq - 1, // ACK the SYN-ACK
+		Flags:        0,             // No flags needed for plain ACK
 	}
 
 	data, err := pkt.Marshal()
@@ -1089,7 +1159,7 @@ func (l *StreamListener) Close() error {
 //
 // Steps:
 //  1. Validate SYN packet
-//  2. Generate random ISN for our side
+//  2. Generate a random stream ID for our side
 //  3. Create connection structure
 //  4. Send SYN-ACK with our MTU
 //  5. Register connection with manager
@@ -1171,22 +1241,20 @@ func extractRemoteMTU(synPkt *Packet, localMTU uint16) uint16 {
 // createIncomingConnection creates a new StreamConn for an incoming SYN.
 // Returns the connection and any error.
 func (l *StreamListener) createIncomingConnection(synPkt *Packet, remotePort uint16, peerDest *go_i2cp.Destination) (*StreamConn, error) {
-	isn, err := generateISN()
-	if err != nil {
-		return nil, fmt.Errorf("generate ISN: %w", err)
-	}
-
 	localStreamID, err := generateStreamID()
 	if err != nil {
 		return nil, fmt.Errorf("generate stream ID: %w", err)
 	}
 
-	recvBuf, err := NewBuffer(64 * 1024)
+	recvBuf, err := NewBuffer(recvBufferSize)
 	if err != nil {
 		return nil, fmt.Errorf("create receive buffer: %w", err)
 	}
 
-	conn := l.initConnectionState(synPkt, remotePort, peerDest, isn, localStreamID, recvBuf)
+	conn := l.initConnectionState(synPkt, remotePort, peerDest, localStreamID, recvBuf)
+	if err := conn.takeHandshakeDataLocked(synPkt); err != nil {
+		return nil, err
+	}
 	return conn, nil
 }
 
@@ -1200,18 +1268,19 @@ func (l *StreamListener) connectionPort(synPkt *Packet) uint16 {
 }
 
 // initConnectionState creates a new StreamConn with initialized state from handshake parameters.
-func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, peerDest *go_i2cp.Destination, isn, localStreamID uint32, recvBuf *RecvBuffer) *StreamConn {
+func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, peerDest *go_i2cp.Destination, localStreamID uint32, recvBuf *RecvBuffer) *StreamConn {
 	ctx, cancel := context.WithCancel(context.Background())
 	conn := &StreamConn{
 		manager:           l.manager,
 		limiter:           l.limiter,
 		session:           l.session,
 		dest:              peerDest,
-		localPort:         l.connectionPort(synPkt),
+		peerOfflineSig:    synPkt.OfflineSignature,
+		localPort:         l.localPort,
 		remotePort:        remotePort,
 		localStreamID:     localStreamID,
 		remoteStreamID:    synPkt.RecvStreamID,
-		sendSeq:           isn,
+		sendSeq:           initialSequenceNum,
 		recvSeq:           synPkt.SequenceNum + 1,
 		windowSize:        DefaultWindowSize, // Per spec: initial window is 6 packets
 		cwnd:              DefaultWindowSize, // Congestion window starts at 6
@@ -1219,7 +1288,7 @@ func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, 
 		rtt:               8 * time.Second,
 		rto:               9 * time.Second,
 		recvBuf:           recvBuf,
-		recvChan:          make(chan *Packet, 32),
+		recvChan:          make(chan *Packet, 2*MaxWindowSize),
 		errChan:           make(chan error, 1),
 		ctx:               ctx,
 		cancel:            cancel,
@@ -1292,6 +1361,10 @@ func (l *StreamListener) handleIncomingSYN(synPkt *Packet, remotePort uint16, re
 		return err
 	}
 	peerDest, _ := l.validateSYNSource(synPkt, remoteDest)
+	if conn := l.findConnection(synPkt, peerDest); conn != nil {
+		log.WithField("remotePort", remotePort).Debug("SYN received again, sending SYN-ACK again")
+		return conn.resendHandshake()
+	}
 	if err := l.checkAccessFilter(peerDest, synPkt); err != nil {
 		return err
 	}
@@ -1310,6 +1383,19 @@ func (l *StreamListener) handleIncomingSYN(synPkt *Packet, remotePort uint16, re
 		conn.cleanupConnectionLocked()
 		conn.mu.Unlock()
 		return err
+	}
+	return nil
+}
+
+// findConnection returns the connection a SYN already created, or nil.
+func (l *StreamListener) findConnection(synPkt *Packet, peerDest *go_i2cp.Destination) *StreamConn {
+	if l.manager == nil {
+		return nil
+	}
+	if v, ok := l.manager.inbound.Load(synPkt.RecvStreamID); ok {
+		if conn := v.(*StreamConn); conn.dest.Base64() == peerDest.Base64() {
+			return conn
+		}
 	}
 	return nil
 }
@@ -1388,23 +1474,24 @@ func (l *StreamListener) validateIncomingSYN(synPkt *Packet, remoteDest *go_i2cp
 	return l.verifySYNReplayPrevention(synPkt)
 }
 
-// finalizeIncomingConnection registers the connection, sends SYN-ACK, and starts the receive loop.
+// finalizeIncomingConnection registers the connection, starts the receive loop,
+// and schedules the SYN-ACK in case there is nothing to send with it soon.
 func (l *StreamListener) finalizeIncomingConnection(conn *StreamConn, remotePort uint16) error {
 	if l.manager != nil {
-		l.manager.RegisterConnection(conn.localPort, remotePort, conn.dest, conn)
-	}
-
-	if err := conn.sendSynAck(); err != nil {
-		if l.manager != nil {
-			l.manager.unregisterConnection(conn)
-		}
-		return fmt.Errorf("send SYN-ACK: %w", err)
+		l.manager.RegisterConnection(l.localPort, remotePort, conn.dest, conn)
+		l.manager.inbound.Store(conn.remoteStreamID, conn)
 	}
 
 	conn.mu.Lock()
 	conn.setState(StateSynRcvd)
 	conn.mu.Unlock()
-	go conn.receiveLoop()
+	startConnectionGoroutines(conn)
+	time.AfterFunc(synAckDelay, func() {
+		if err := conn.sendSynAck(); err != nil {
+			log.WithError(err).Warn("failed to send SYN-ACK")
+			conn.abort()
+		}
+	})
 
 	return l.queueConnectionForAccept(conn, remotePort)
 }
@@ -1414,8 +1501,18 @@ func (l *StreamListener) finalizeIncomingConnection(conn *StreamConn, remotePort
 func (s *StreamConn) sendSynAck() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.sendSynAckLocked(nil)
+}
+
+// sendSynAckLocked sends the SYN-ACK with the first data, if it wasn't sent yet.
+// Must be called with s.mu held.
+func (s *StreamConn) sendSynAckLocked(payload []byte) error {
+	if s.sendSeq != initialSequenceNum || s.cleanupDone {
+		return nil
+	}
 
 	pkt := s.buildSynAckPacket()
+	pkt.Payload = payload
 
 	if err := s.signSynAckPacket(pkt); err != nil {
 		return err
@@ -1427,6 +1524,7 @@ func (s *StreamConn) sendSynAck() error {
 
 	s.logSentSynAck(pkt)
 	s.sendSeq++
+	s.totalBytesSent += uint64(len(payload))
 	return nil
 }
 
@@ -1440,8 +1538,8 @@ func (s *StreamConn) buildSynAckPacket() *Packet {
 		flags |= FlagProfileInteractive
 	}
 	return &Packet{
-		SendStreamID:    s.localStreamID,
-		RecvStreamID:    s.remoteStreamID,
+		SendStreamID:    s.remoteStreamID,
+		RecvStreamID:    s.localStreamID,
 		SequenceNum:     s.sendSeq,
 		AckThrough:      s.recvSeq - 1,
 		Flags:           flags,
@@ -1468,8 +1566,8 @@ func (s *StreamConn) transmitSynAckPacket(pkt *Packet) error {
 	if err != nil {
 		return fmt.Errorf("marshal SYN-ACK: %w", err)
 	}
-	stream := go_i2cp.NewStream(data)
-	if err := s.session.SendMessage(s.dest, 6, s.localPort, s.remotePort, stream, 0); err != nil {
+	s.handshakeData, s.handshakeSent = data, time.Now()
+	if err := s.sendViaI2CP(data); err != nil {
 		return fmt.Errorf("send SYN-ACK message: %w", err)
 	}
 	return nil
@@ -1492,7 +1590,8 @@ func (s *StreamConn) validateWriteStateLocked() error {
 	if s.closed {
 		return fmt.Errorf("connection closed")
 	}
-	if s.state != StateEstablished {
+	// An accepted connection can answer before the peer acknowledged our SYN-ACK.
+	if s.state != StateEstablished && s.state != StateSynRcvd {
 		return fmt.Errorf("connection not established (state: %s)", s.state)
 	}
 	if !s.writeDeadline.IsZero() && time.Now().After(s.writeDeadline) {
@@ -1620,11 +1719,22 @@ func (s *StreamConn) handleChokeWaitLocked() error {
 	return s.waitForChokeFallback()
 }
 
+// windowFullLocked reports whether we have to wait before sending more data.
+// Data must not overtake our SYN-ACK, as i2pd drops the connection then. So
+// after the data in the SYN-ACK we wait until the peer has acknowledged it.
+// Must be called with s.mu held.
+func (s *StreamConn) windowFullLocked() bool {
+	if s.state == StateSynRcvd {
+		return s.sendSeq != initialSequenceNum
+	}
+	return s.sentPackets != nil && uint32(len(s.sentPackets)) >= s.cwnd
+}
+
 // waitForWindowSpace waits for space in the congestion window before sending.
 // Returns the number of bytes already written (for partial write reporting) and any error.
 // Must be called with s.mu held.
 func (s *StreamConn) waitForWindowSpace(bytesWritten int) error {
-	for s.sendCond != nil && s.sentPackets != nil && uint32(len(s.sentPackets)) >= s.cwnd && !s.closed {
+	for s.sendCond != nil && s.windowFullLocked() && !s.closed {
 		if err := s.checkWriteDeadlineLocked(); err != nil {
 			return err
 		}
@@ -1677,9 +1787,12 @@ func (s *StreamConn) setupWindowWaitTimer() (*time.Timer, chan struct{}) {
 // The ResendDelay field is set to the current RTO in seconds, indicating how long
 // we will wait before retransmitting if no ACK is received.
 func (s *StreamConn) sendDataChunk(chunk []byte) error {
+	if s.state == StateSynRcvd {
+		return s.sendSynAckLocked(chunk)
+	}
 	pkt := &Packet{
-		SendStreamID: s.localStreamID,
-		RecvStreamID: s.remoteStreamID,
+		SendStreamID: s.remoteStreamID,
+		RecvStreamID: s.localStreamID,
 		SequenceNum:  s.sendSeq,
 		AckThrough:   s.recvSeq - 1,
 		Flags:        0, // No flags needed for data packet
@@ -1878,6 +1991,7 @@ func (s *StreamConn) consumeBufferDataLocked(buf []byte) (int, error) {
 func (s *StreamConn) handlePostReadActionsLocked() {
 	if len(s.outOfOrderPackets) > 0 {
 		s.deliverBufferedPacketsLocked()
+		s.finishCloseLocked()
 	}
 
 	if s.sendingChoke {
@@ -1973,6 +2087,7 @@ func (s *StreamConn) retransmitTimer() {
 				// Fatal error (max retries exceeded) - close connection
 				log.WithError(err).Error("retransmission failed, closing connection")
 				s.Close()
+				s.abort()
 				return
 			}
 		}
@@ -1992,7 +2107,10 @@ func (s *StreamConn) findTimedOutPacketsLocked() []uint32 {
 		}
 	}
 
-	return timedOutSeqs
+	// Resend at most half of the packets in flight, the oldest first.
+	slices.SortFunc(timedOutSeqs, func(a, b uint32) int { return int(int32(a - b)) })
+	limit := min(maxTimeoutResends, (len(s.sentPackets)+1)/2)
+	return timedOutSeqs[:min(limit, len(timedOutSeqs))]
 }
 
 // applyExponentialBackoffLocked doubles the RTO per RFC 6298 (capped at MaxRTO).
@@ -2174,7 +2292,12 @@ func (s *StreamConn) processPacket(pkt *Packet) error {
 
 	s.lastActivity = time.Now()
 	s.logProcessingPacket(pkt)
-	return s.dispatchPacketByFlags(pkt)
+	err := s.dispatchPacketByFlags(pkt)
+	if s.lingering && !s.closePending && len(s.sentPackets) == 0 {
+		s.setState(StateClosed)
+		s.cleanupConnectionLocked()
+	}
+	return err
 }
 
 // logProcessingPacket logs debug information about the packet being processed.
@@ -2199,13 +2322,27 @@ func (s *StreamConn) logProcessingPacket(pkt *Packet) {
 // Note: Order matters! More specific cases first. Plain ACK must be checked before
 // data payload to ensure packets with seq=0 are handled correctly.
 func (s *StreamConn) dispatchPacketByFlags(pkt *Packet) error {
+	if s.state == StateSynRcvd && pkt.SendStreamID != 0 && pkt.Flags&(FlagSYN|FlagRESET|FlagNoACK) == 0 {
+		// The peer has our SYN-ACK. It may tell us so with a plain ACK or
+		// with its first data, so the packet is processed as usual below.
+		s.measureHandshakeRTTLocked()
+		s.setState(StateEstablished)
+		if s.closePending {
+			s.closePending = false
+			s.sendCloseIfEstablished()
+		}
+		if s.sendCond != nil {
+			s.sendCond.Broadcast()
+		}
+	}
+
 	switch {
+	case pkt.Flags&FlagSYN != 0 && pkt.SendStreamID > 0 && s.state != StateSynSent:
+		// The peer sent its SYN-ACK again, so our ACK was lost.
+		return s.sendAckLocked()
 	case pkt.Flags&FlagSYN != 0 && pkt.SendStreamID > 0:
 		// SYN-ACK: SYN flag set and has a stream ID (response, not initial SYN)
 		return s.handleSynAckLocked(pkt)
-	case s.state == StateSynRcvd && pkt.Flags&FlagSYN == 0 && pkt.Flags&FlagCLOSE == 0 && pkt.Flags&FlagRESET == 0:
-		// Final ACK of three-way handshake: not SYN/CLOSE/RESET while in SynRcvd state
-		return s.handleFinalAckLocked(pkt)
 	case pkt.Flags&FlagCLOSE != 0:
 		return s.handleCloseLocked(pkt)
 	case pkt.Flags&FlagRESET != 0:
@@ -2216,11 +2353,22 @@ func (s *StreamConn) dispatchPacketByFlags(pkt *Packet) error {
 		// send an ACK, which is correct. This case must be checked BEFORE the
 		// data payload case to handle plain ACK packets with any payload correctly.
 		return s.handleAckLocked(pkt)
-	case len(pkt.Payload) > 0:
-		return s.handleDataLocked(pkt)
 	default:
-		log.WithField("flags", pkt.Flags).Debug("packet with no recognized flags")
+		return s.receiveDataLocked(pkt)
 	}
+}
+
+// receiveDataLocked processes the ACK and the data of a packet with a sequence
+// number. The data may be empty, the packet still counts.
+// Must be called with s.mu held.
+func (s *StreamConn) receiveDataLocked(pkt *Packet) error {
+	if err := s.handleAckLocked(pkt); err != nil {
+		return err
+	}
+	if err := s.handleDataLocked(pkt); err != nil {
+		return err
+	}
+	s.finishCloseLocked()
 	return nil
 }
 
@@ -2232,10 +2380,10 @@ func (s *StreamConn) handleSynAckLocked(pkt *Packet) error {
 		return fmt.Errorf("unexpected SYN-ACK")
 	}
 
-	s.remoteStreamID = pkt.SendStreamID
+	s.remoteStreamID = pkt.RecvStreamID
 	log.WithField("remoteSeq", pkt.SequenceNum).Debug("received SYN-ACK")
 
-	// Extract remote ISN and MTU
+	// Extract remote sequence number and MTU
 	s.recvSeq = pkt.SequenceNum + 1 // Next expected sequence
 
 	// Extract MTU from packet if present (FlagMaxPacketSizeIncluded)
@@ -2262,41 +2410,29 @@ func (s *StreamConn) handleSynAckLocked(pkt *Packet) error {
 	return nil
 }
 
-// handleFinalAckLocked processes the final ACK of handshake (server side).
+// verifyPeerSignatureLocked checks that a packet was signed by the peer of this
+// connection. A peer with an offline key sends it in its SYN or SYN-ACK only,
+// so it is kept for the packets that follow.
 // Must be called with s.mu held.
-func (s *StreamConn) handleFinalAckLocked(pkt *Packet) error {
-	log.WithField("ack", pkt.AckThrough).Debug("received final ACK")
-
-	// Verify ACK is for our SYN-ACK
-	if pkt.AckThrough != s.sendSeq-1 {
-		log.WithFields(map[string]interface{}{
-			"expected": s.sendSeq - 1,
-			"got":      pkt.AckThrough,
-		}).Warn("ACK number mismatch")
+func (s *StreamConn) verifyPeerSignatureLocked(pkt *Packet, name string) error {
+	if pkt.Flags&FlagSignatureIncluded == 0 {
+		return fmt.Errorf("%s signature verification failed - no signature flag included", name)
+	}
+	if pkt.FromDestination == nil || s.dest == nil || pkt.FromDestination.Base64() != s.dest.Base64() {
+		return fmt.Errorf("%s signature verification failed - destination mismatch", name)
 	}
 
-	// Initialize ackThrough from the final ACK of the 3-way handshake.
-	// This is critical: the client's ACK acknowledges our SYN-ACK (with AckThrough = our ISN).
-	// We must initialize ackThrough here so that subsequent ACK comparisons
-	// using seqGreaterThan() work correctly. Without this, ackThrough stays at 0
-	// and seqGreaterThan(small_positive, 0) can fail due to signed int32 overflow.
-	s.ackThrough = pkt.AckThrough
-
-	// Transition to ESTABLISHED
-	s.setState(StateEstablished)
-
-	// Start retransmit timer now that we're established
-	// (receiveLoop was already started in handleIncomingSYN)
-	go s.retransmitTimer()
-
-	// Start inactivity timer for keepalive detection
-	go s.inactivityTimer()
-
-	log.WithFields(map[string]interface{}{
-		"state":         s.state.String(),
-		"negotiatedMTU": s.getNegotiatedMTULocked(),
-	}).Info("server-side connection established")
-
+	var err error
+	if s.peerOfflineSig != nil && pkt.Flags&FlagOfflineSignature == 0 {
+		err = verifyTransientSignature(pkt, s.peerOfflineSig)
+	} else {
+		err = VerifyPacketSignature(pkt, nil)
+	}
+	if err != nil {
+		log.WithError(err).Warn(name + " signature verification failed - rejecting packet")
+		return fmt.Errorf("%s signature verification failed: %w", name, err)
+	}
+	log.Debug(name + " signature verified successfully")
 	return nil
 }
 
@@ -2305,33 +2441,41 @@ func (s *StreamConn) handleFinalAckLocked(pkt *Packet) error {
 func (s *StreamConn) handleCloseLocked(pkt *Packet) error {
 	log.Debug("received CLOSE")
 
-	if pkt.Flags&FlagSignatureIncluded == 0 {
-		return fmt.Errorf("CLOSE signature verification failed - no signature flag included")
+	if err := s.verifyPeerSignatureLocked(pkt, "CLOSE"); err != nil {
+		return err
 	}
 
-	// ensures the signature is coming from the established peer
-	if pkt.FromDestination == nil || s.dest == nil || pkt.FromDestination.Base64() != s.dest.Base64() {
-		return fmt.Errorf("CLOSE signature verification failed - destination mismatch")
+	s.closeReceived, s.closeSeq = true, pkt.SequenceNum
+	if pkt.SequenceNum > 0 {
+		return s.receiveDataLocked(pkt)
 	}
+	s.finishCloseLocked()
+	return s.handleAckLocked(pkt)
+}
 
-	// Verify CLOSE signature if present
-	if err := VerifyPacketSignature(pkt, nil); err != nil {
-		log.WithError(err).Warn("CLOSE signature verification failed - rejecting packet")
-		return fmt.Errorf("CLOSE signature verification failed: %w", err)
+// finishCloseLocked closes the connection if the peer sent a CLOSE and
+// everything it sent before that has arrived.
+// Must be called with s.mu held.
+func (s *StreamConn) finishCloseLocked() {
+	if !s.closeReceived || s.cleanupDone || !seqLessThan(s.closeSeq, s.recvSeq) {
+		return
 	}
-
-	log.Debug("CLOSE signature verified successfully")
 
 	switch s.state {
-	case StateEstablished:
+	case StateEstablished, StateSynRcvd:
 		// Peer initiated close - send CLOSE response
-		if err := s.sendCloseLocked(); err != nil {
-			log.WithError(err).Warn("failed to send CLOSE response")
+		missing := len(s.sentPackets) > 0
+		if s.sendCloseIfEstablished() && missing {
+			s.lingerLocked()
+			return
 		}
 		s.setState(StateClosed)
 		s.cleanupConnectionLocked()
 
 	case StateClosing:
+		if s.lingering && len(s.sentPackets) > 0 {
+			return
+		}
 		// Peer responded to our close
 		s.setState(StateClosed)
 		s.cleanupConnectionLocked()
@@ -2339,8 +2483,6 @@ func (s *StreamConn) handleCloseLocked(pkt *Packet) error {
 	default:
 		log.WithField("state", s.state.String()).Warn("unexpected CLOSE")
 	}
-
-	return nil
 }
 
 // handleResetLocked processes a RESET packet.
@@ -2348,21 +2490,9 @@ func (s *StreamConn) handleCloseLocked(pkt *Packet) error {
 func (s *StreamConn) handleResetLocked(pkt *Packet) error {
 	log.Warn("received RESET - aborting connection")
 
-	if pkt.Flags&FlagSignatureIncluded == 0 {
-		return fmt.Errorf("RESET signature verification failed - no signature flag included")
+	if err := s.verifyPeerSignatureLocked(pkt, "RESET"); err != nil {
+		return err
 	}
-
-	// ensures the signature is coming from the established peer
-	if pkt.FromDestination == nil || s.dest == nil || pkt.FromDestination.Base64() != s.dest.Base64() {
-		return fmt.Errorf("RESET signature verification failed - destination mismatch")
-	}
-
-	// Verify RESET signature if present
-	if err := VerifyPacketSignature(pkt, nil); err != nil {
-		log.WithError(err).Warn("RESET signature verification failed - rejecting packet")
-		return fmt.Errorf("RESET signature verification failed: %w", err)
-	}
-	log.Debug("RESET signature verified successfully")
 
 	s.setState(StateClosed)
 	s.cleanupConnectionLocked()
@@ -2445,8 +2575,8 @@ func (s *StreamConn) getResendDelaySeconds() uint8 {
 // Must be called with s.mu held.
 func (s *StreamConn) measureRTTFromAck(ackThrough uint32) {
 	info, exists := s.sentPackets[ackThrough]
-	if !exists {
-		return
+	if !exists || info.retryCount > 0 {
+		return // unknown which of the packets was acknowledged
 	}
 
 	rtt := time.Since(info.sentTime)
@@ -2501,6 +2631,12 @@ func (s *StreamConn) handleNACKsLocked(nacks []uint32) {
 	retransmitTriggered := false
 
 	for _, nackSeq := range nacks {
+		// An ACK can't cover a packet that was just sent again. Peers that send
+		// an ACK for every packet would make us send it many times.
+		if info, ok := s.sentPackets[nackSeq]; ok && info.retryCount > 0 && time.Since(info.sentTime) < s.srtt {
+			continue
+		}
+
 		// Increment NACK count for this sequence
 		s.nackCounts[nackSeq]++
 		count := s.nackCounts[nackSeq]
@@ -2514,9 +2650,13 @@ func (s *StreamConn) handleNACKsLocked(nacks []uint32) {
 		// Only trigger fast retransmit after receiving threshold NACKs
 		if count >= FastRetransmitThreshold {
 			if !retransmitTriggered {
-				// Only reduce window once per batch of NACKs (on first retransmit)
+				// Only reduce window once per batch of NACKs (on first retransmit),
+				// and once per RTT as all of them come from the same window
 				retransmitTriggered = true
-				s.reduceCongestionWindowLocked()
+				if time.Since(s.windowReducedAt) >= s.srtt {
+					s.windowReducedAt = time.Now()
+					s.reduceCongestionWindowLocked()
+				}
 			}
 
 			if err := s.retransmitPacketLocked(nackSeq); err != nil {
@@ -2625,46 +2765,26 @@ func (s *StreamConn) stopPersistTimerLocked() {
 	}
 }
 
-// sendProbePacketLocked sends a small probe packet while choked.
-// Per I2P streaming spec: "occasional 'probe' data packets to compensate for
-// possible lost unchoke packets."
-// The probe is a minimal data packet (1 byte) to elicit an ACK/unchoke from the peer.
+// sendProbePacketLocked sends the oldest unacknowledged packet again while
+// choked. The peer answers it with an ACK that tells whether we are still
+// choked, in case its unchoke was lost.
 // Must be called with s.mu held.
 func (s *StreamConn) sendProbePacketLocked() {
-	if s.session == nil || s.closed {
+	if s.session == nil || s.closed || len(s.sentPackets) == 0 {
 		return
 	}
 
-	// Build a minimal probe packet with 1 byte of data
-	// This is just enough to trigger an ACK response from the peer
-	pkt := &Packet{
-		SendStreamID: s.localStreamID,
-		RecvStreamID: s.remoteStreamID,
-		SequenceNum:  s.sendSeq,
-		AckThrough:   s.recvSeq - 1,
-		Payload:      []byte{0}, // Minimal probe payload
+	oldest := s.sendSeq
+	for seq := range s.sentPackets {
+		if seqLessThan(seq, oldest) {
+			oldest = seq
+		}
 	}
-
-	// Marshal and send
-	data, err := pkt.Marshal()
-	if err != nil {
-		log.WithError(err).Warn("failed to marshal probe packet")
-		return
-	}
-
-	// Per TCP persist timer semantics, we DO increment sequence
-	// so the peer can ACK it properly
-	s.sendSeq++
-
-	// Send probe packet using I2CP
-	stream := go_i2cp.NewStream(data)
-	err = s.session.SendMessage(s.dest, 6, s.localPort, s.remotePort, stream, 0)
-	if err != nil {
+	if err := s.retransmitPacketLocked(oldest); err != nil {
 		log.WithError(err).Warn("failed to send probe packet")
 		return
 	}
-
-	log.WithField("seq", pkt.SequenceNum).Debug("sent probe packet while choked")
+	log.WithField("seq", oldest).Debug("sent probe packet while choked")
 }
 
 // handleOptionalDelayLocked processes the choke/unchoke mechanism.
@@ -2724,6 +2844,9 @@ func (s *StreamConn) handleAckLocked(pkt *Packet) error {
 		s.measureRTTFromAck(pkt.AckThrough)
 		s.cleanupAckedPacketsLocked(oldAck, pkt.AckThrough, pkt.NACKs)
 		s.updateCongestionWindow()
+	} else if pkt.AckThrough == s.ackThrough {
+		// The peer may have received packets it was missing so far.
+		s.cleanupAckedPacketsLocked(s.ackThrough, pkt.AckThrough, pkt.NACKs)
 	}
 
 	s.handleNACKsLocked(pkt.NACKs)
@@ -2773,11 +2896,6 @@ func (s *StreamConn) processInSequencePacketLocked(pkt *Packet, seq uint32) erro
 	s.totalBytesReceived += uint64(n)
 	s.removeFromNACKListLocked(seq)
 	s.deliverBufferedPacketsLocked()
-
-	// Per I2P streaming spec, ackThrough is always valid unless NO_ACK flag is set
-	if pkt.Flags&FlagNoACK == 0 && seqGreaterThan(pkt.AckThrough, s.ackThrough) {
-		s.ackThrough = pkt.AckThrough
-	}
 
 	s.manageChokeStateLocked()
 	s.recvCond.Broadcast()
@@ -2862,12 +2980,15 @@ func (s *StreamConn) handleDataLocked(pkt *Packet) error {
 		return s.processInSequencePacketLocked(pkt, seq)
 	}
 
-	// Case 2: Duplicate or old packet - ignore
+	// Case 2: Duplicate or old packet - the peer missed our ACK, so send it again
 	if seqLessThan(seq, s.recvSeq) {
 		log.WithFields(map[string]interface{}{
 			"expected": s.recvSeq,
 			"got":      seq,
-		}).Debug("duplicate or old packet - ignoring")
+		}).Debug("duplicate or old packet - sending ACK again")
+		if err := s.sendAckLocked(); err != nil {
+			log.WithError(err).Warn("failed to send ACK")
+		}
 		return nil
 	}
 
@@ -3046,6 +3167,9 @@ func (s *StreamConn) cleanupAckedPacketsLocked(oldAck, newAck uint32, currentNAC
 	cleaned := 0
 	nackCountsCleaned := 0
 	for seq := range s.sentPackets {
+		if _, isNacked := nackSet[seq]; isNacked {
+			continue
+		}
 		// Use wrap-around safe comparison for sequence numbers
 		if seqLessThanOrEqual(seq, newAck) {
 			delete(s.sentPackets, seq)
@@ -3141,16 +3265,33 @@ func (s *StreamConn) handleIncomingPacket(pkt *Packet) error {
 	}
 }
 
+// highestReceivedLocked returns the sequence number of the newest packet we
+// have. It goes into AckThrough together with NACKs for the missing packets
+// before it, so that the peer resends those and nothing else.
+// Must be called with s.mu held.
+func (s *StreamConn) highestReceivedLocked() uint32 {
+	highest := s.recvSeq - 1
+	for seq := range s.outOfOrderPackets {
+		if seqGreaterThan(seq, highest) {
+			highest = seq
+		}
+	}
+	return highest
+}
+
 // sendAckLocked sends an ACK packet with optional NACKs for selective retransmission.
 // Per I2P streaming spec: sequenceNum=0 without SYN flag = plain ACK packet.
 // There is no explicit ACK flag; ackThrough is always valid.
 // Must be called with s.mu held.
 func (s *StreamConn) sendAckLocked() error {
+	if s.state == StateSynRcvd && s.sendSeq == initialSequenceNum {
+		return s.sendSynAckLocked(nil)
+	}
 	pkt := &Packet{
-		SendStreamID:  s.localStreamID,  // Our stream ID
-		RecvStreamID:  s.remoteStreamID, // Peer's stream ID
-		SequenceNum:   0,                // seq=0 without SYN = plain ACK per spec
-		AckThrough:    s.recvSeq - 1,
+		SendStreamID:  s.remoteStreamID,
+		RecvStreamID:  s.localStreamID,
+		SequenceNum:   0, // seq=0 without SYN = plain ACK per spec
+		AckThrough:    s.highestReceivedLocked(),
 		Flags:         0, // No flags needed for plain ACK
 		OptionalDelay: 0, // Request immediate ACK (MVP: no delay optimization)
 	}
@@ -3172,10 +3313,10 @@ func (s *StreamConn) sendAckLocked() error {
 // Must be called with s.mu held.
 func (s *StreamConn) sendChokeSignalLocked() error {
 	pkt := &Packet{
-		SendStreamID:  s.localStreamID,
-		RecvStreamID:  s.remoteStreamID,
+		SendStreamID:  s.remoteStreamID,
+		RecvStreamID:  s.localStreamID,
 		SequenceNum:   0, // seq=0 without SYN = plain ACK per spec
-		AckThrough:    s.recvSeq - 1,
+		AckThrough:    s.highestReceivedLocked(),
 		Flags:         FlagDelayRequested, // Only delay flag needed for choke
 		OptionalDelay: SendDelayChoke,     // >= MinDelayChoke = choked per I2P streaming spec
 	}
@@ -3197,10 +3338,10 @@ func (s *StreamConn) sendChokeSignalLocked() error {
 // Must be called with s.mu held.
 func (s *StreamConn) sendUnchokeSignalLocked() error {
 	pkt := &Packet{
-		SendStreamID:  s.localStreamID,
-		RecvStreamID:  s.remoteStreamID,
+		SendStreamID:  s.remoteStreamID,
+		RecvStreamID:  s.localStreamID,
 		SequenceNum:   0, // seq=0 without SYN = plain ACK per spec
-		AckThrough:    s.recvSeq - 1,
+		AckThrough:    s.highestReceivedLocked(),
 		Flags:         FlagDelayRequested, // Only delay flag needed for unchoke
 		OptionalDelay: 0,                  // 0-60000 = not choked
 	}
@@ -3239,9 +3380,9 @@ func (s *StreamConn) sendPacketLocked(pkt *Packet) error {
 }
 
 // trackPacketForRetransmission stores data packets for potential retransmission on NACK.
-// Only tracks packets with payload (data packets), not control packets.
+// Only tracks packets the peer acknowledges: data packets and the CLOSE.
 func (s *StreamConn) trackPacketForRetransmission(pkt *Packet, data []byte) {
-	if len(pkt.Payload) == 0 {
+	if len(pkt.Payload) == 0 && pkt.Flags&FlagCLOSE == 0 {
 		return
 	}
 	if s.sentPackets == nil {
@@ -3330,11 +3471,9 @@ func (s *StreamConn) getNegotiatedMTULocked() uint16 {
 //  2. The connection state transitions to StateClosing
 //  3. Local resources are cleaned up immediately (TCB saved to cache)
 //
-// Note: This implementation does not wait for the peer's CLOSE acknowledgment
-// before returning. This is intentional for simplicity, but means:
-//   - Data in flight may not be delivered
-//   - Use SetWriteDeadline before Close() if delivery is critical
-//   - Consider sending all data and waiting for ACKs before closing
+// Close does not wait for the peer. The connection is kept in the background
+// until the peer has all data, or for lingerTimeout. Closing the StreamManager
+// drops what is left.
 //
 // Java I2P reference: ConnectionPacketHandler.java "this is fine, half-close"
 // indicates that half-close was a "major bug before 0.9.9" where packets were
@@ -3349,23 +3488,53 @@ func (s *StreamConn) Close() error {
 
 	log.Info("closing connection")
 
-	s.sendCloseIfEstablished()
-	s.cleanupConnectionLocked()
-
+	switch {
+	case s.state == StateSynRcvd && s.session != nil:
+		s.closePending = true
+		s.lingerLocked()
+	case s.sendCloseIfEstablished():
+		s.lingerLocked()
+	default:
+		s.cleanupConnectionLocked()
+	}
 	return nil
 }
 
-// sendCloseIfEstablished sends a CLOSE packet if the connection is established.
+// lingerLocked ends the use of the connection by the application, but keeps
+// resending what the peer is missing until it has everything.
 // Must be called with s.mu held.
-func (s *StreamConn) sendCloseIfEstablished() {
-	if s.state != StateEstablished {
-		return
+func (s *StreamConn) lingerLocked() {
+	s.lingering = true
+	s.closed = true
+	s.stopPersistTimerLocked()
+	s.wakeBlockedGoroutines()
+	s.lingerTimer = time.AfterFunc(lingerTimeout, s.abort)
+}
+
+// abort drops the connection, even if the peer is still missing data.
+func (s *StreamConn) abort() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.cleanupDone {
+		s.setState(StateClosed)
+		s.cleanupConnectionLocked()
+	}
+}
+
+// sendCloseIfEstablished sends a CLOSE packet if the connection is established,
+// and reports whether it was sent.
+// Must be called with s.mu held.
+func (s *StreamConn) sendCloseIfEstablished() bool {
+	if s.state != StateEstablished && s.state != StateSynRcvd {
+		return false
 	}
 
-	if err := s.sendCloseLocked(); err != nil {
+	err := s.sendCloseLocked()
+	if err != nil {
 		log.WithError(err).Warn("failed to send CLOSE packet")
 	}
 	s.setState(StateClosing)
+	return err == nil
 }
 
 // cleanupConnectionLocked performs connection cleanup: unregisters from manager,
@@ -3398,6 +3567,9 @@ func (s *StreamConn) cleanupConnectionLocked() {
 	}
 	// Stop persist timer if running
 	s.stopPersistTimerLocked()
+	if s.lingerTimer != nil {
+		s.lingerTimer.Stop()
+	}
 
 	s.cancel()
 	s.closed = true
@@ -3420,8 +3592,8 @@ func (s *StreamConn) wakeBlockedGoroutines() {
 // Must be called with s.mu held.
 func (s *StreamConn) sendCloseLocked() error {
 	pkt := &Packet{
-		SendStreamID: s.localStreamID,  // Our stream ID
-		RecvStreamID: s.remoteStreamID, // Peer's stream ID
+		SendStreamID: s.remoteStreamID,
+		RecvStreamID: s.localStreamID,
 		SequenceNum:  s.sendSeq,
 		AckThrough:   s.recvSeq - 1,
 		Flags:        FlagCLOSE,

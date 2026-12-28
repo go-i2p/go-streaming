@@ -8,29 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestGenerateISNUniqueness verifies that generateISN produces unique values.
-// ISN must be unpredictable to prevent sequence number attacks.
-func TestGenerateISNUniqueness(t *testing.T) {
-	isn1, err := generateISN()
-	require.NoError(t, err, "first ISN generation should succeed")
-
-	isn2, err := generateISN()
-	require.NoError(t, err, "second ISN generation should succeed")
-
-	// While theoretically possible to generate the same ISN twice,
-	// it's astronomically unlikely with a 32-bit random number
-	assert.NotEqual(t, isn1, isn2, "consecutive ISNs should be different")
-
-	// Generate 100 ISNs and verify they're all unique
-	seenISNs := make(map[uint32]bool)
-	for i := 0; i < 100; i++ {
-		isn, err := generateISN()
-		require.NoError(t, err)
-		assert.False(t, seenISNs[isn], "ISN %d was generated twice", isn)
-		seenISNs[isn] = true
-	}
-}
-
 // TestDialMTUValidation verifies MTU validation in Dial.
 func TestDialMTUValidation(t *testing.T) {
 	tests := []struct {
@@ -166,14 +143,11 @@ func TestListenerClose(t *testing.T) {
 
 // TestConnStateTransitions verifies state tracking works correctly.
 func TestConnStateTransitions(t *testing.T) {
-	isn, err := generateISN()
-	require.NoError(t, err)
-
 	recvBuf, err := NewBuffer(1024)
 	require.NoError(t, err)
 
 	conn := &StreamConn{
-		sendSeq:    isn,
+		sendSeq:    initialSequenceNum,
 		windowSize: DefaultWindowSize,
 		recvBuf:    recvBuf,
 		state:      StateInit,
@@ -349,8 +323,8 @@ func TestProcessSynAck(t *testing.T) {
 	}
 
 	synAckPkt := &Packet{
-		SendStreamID: 5678,
-		RecvStreamID: 1234,
+		SendStreamID: 1234,
+		RecvStreamID: 5678,
 		SequenceNum:  100,         // Remote ISN
 		AckThrough:   41,          // ACKing our SYN (must match sendSeq - 1 = original ISN)
 		Flags:        FlagSYN | 0, // No flags needed - ackThrough always valid per spec
@@ -384,8 +358,8 @@ func TestProcessSynAck_InvalidAckThrough(t *testing.T) {
 	}
 
 	synAckPkt := &Packet{
-		SendStreamID: 5678,
-		RecvStreamID: 1234,
+		SendStreamID: 1234,
+		RecvStreamID: 5678,
 		SequenceNum:  100,
 		AckThrough:   99, // Wrong! Should be 41 (sendSeq - 1) to ACK our SYN
 		Flags:        FlagSYN,
@@ -401,8 +375,8 @@ func TestProcessSynAck_InvalidAckThrough(t *testing.T) {
 	assert.Equal(t, uint32(0), conn.remoteStreamID, "remoteStreamID should not be updated on error")
 }
 
-// TestProcessSynAck_ZeroSequenceNumber verifies warning is logged for seq=0.
-// While technically valid (1 in 2^32 chance for random ISN), it's unusual and logged.
+// TestProcessSynAck_ZeroSequenceNumber verifies that a SYN-ACK with sequence
+// number 0, as sent by Java I2P and i2pd, is accepted.
 func TestProcessSynAck_ZeroSequenceNumber(t *testing.T) {
 	recvBuf, err := NewBuffer(1024)
 	require.NoError(t, err)
@@ -419,16 +393,15 @@ func TestProcessSynAck_ZeroSequenceNumber(t *testing.T) {
 	}
 
 	synAckPkt := &Packet{
-		SendStreamID: 5678,
-		RecvStreamID: 1234,
-		SequenceNum:  0,  // Zero ISN - unusual but technically valid
+		SendStreamID: 1234,
+		RecvStreamID: 5678,
+		SequenceNum:  0,  // Always 0 from other implementations
 		AckThrough:   41, // Correctly ACKs our SYN (sendSeq - 1)
 		Flags:        FlagSYN,
 	}
 
-	// Should succeed (just logs warning) since 0 is technically valid
 	err = conn.processSynAck(synAckPkt)
-	require.NoError(t, err, "processSynAck should accept seq=0 (warns but doesn't reject)")
+	require.NoError(t, err, "processSynAck should accept seq=0")
 
 	// Verify connection state was updated correctly
 	assert.Equal(t, uint32(1), conn.recvSeq, "recvSeq should be 0+1=1")

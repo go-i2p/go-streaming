@@ -4,7 +4,8 @@ go 1.26.8
 
 require (
 	github.com/go-i2p/common v0.1.70002-0.20261119215643-04ce16da67a0
-	github.com/go-i2p/go-i2cp v0.1.70002-0.20261119225148-663cb449c60a
+	github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f
+	github.com/go-i2p/go-i2cp v0.1.70002-0.20261226185610-03659634144c
 	github.com/go-i2p/logger v0.1.70001
 	github.com/stretchr/testify v1.12.1
 )
@@ -12,7 +13,6 @@ require (
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f // indirect
 	github.com/oklog/ulid/v2 v2.1.2 // indirect
 	github.com/samber/lo v1.53.0 // indirect
 	github.com/samber/oops v1.23.1 // indirect

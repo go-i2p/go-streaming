@@ -177,19 +177,24 @@ func TestPersistTimerStopsOnClose(t *testing.T) {
 	require.False(t, hasStopChan, "stop chan should be nil after stop")
 }
 
-// TestSendProbePacketLocked verifies probe packet format and sending.
+// TestSendProbePacketLocked verifies that a probe is the oldest unacknowledged
+// packet, and not new data that the peer would add to the stream.
 func TestSendProbePacketLocked(t *testing.T) {
 	s := newTestStreamConnForChokeProbe(t)
 
-	initialSeq := s.sendSeq
-
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	initialSeq := s.sendSeq
+	for _, seq := range []uint32{998, 997, 999} {
+		data, err := (&Packet{SendStreamID: 200, RecvStreamID: 100, SequenceNum: seq, Payload: []byte("x")}).Marshal()
+		require.NoError(t, err)
+		s.sentPackets[seq] = &sentPacket{data: data}
+	}
 	s.sendProbePacketLocked()
-	newSeq := s.sendSeq
-	s.mu.Unlock()
 
-	// Sequence should be incremented
-	require.Equal(t, initialSeq+1, newSeq, "sequence should be incremented after probe")
+	require.Equal(t, initialSeq, s.sendSeq, "a probe must not use a new sequence number")
+	require.Equal(t, 1, s.sentPackets[997].retryCount, "the oldest packet should be sent")
+	require.Zero(t, s.sentPackets[998].retryCount)
 }
 
 // TestPersistTimerNoSessionNoStart verifies timer doesn't start without session.
@@ -282,25 +287,6 @@ func TestChokeUnchokeSequence(t *testing.T) {
 	s.mu.Lock()
 	s.stopPersistTimerLocked()
 	s.mu.Unlock()
-}
-
-// TestProbeSendsMinimalPayload verifies probe packet has minimal 1-byte payload.
-func TestProbeSendsMinimalPayload(t *testing.T) {
-	s := newTestStreamConnForChokeProbe(t)
-
-	// The probe packet construction is inside sendProbePacketLocked.
-	// We can verify by checking that the function completes without error
-	// and increments the sequence number (indicating successful build).
-
-	initialSeq := s.sendSeq
-
-	s.mu.Lock()
-	s.sendProbePacketLocked()
-	finalSeq := s.sendSeq
-	s.mu.Unlock()
-
-	require.Equal(t, initialSeq+1, finalSeq,
-		"sendSeq should increment, indicating packet was built and sent")
 }
 
 // TestPersistTimerClosedConnectionDoesNotSend verifies closed conn stops probing.

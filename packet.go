@@ -96,6 +96,10 @@ type OfflineSig struct {
 //   - Uses standard library encoding/binary for serialization
 //   - Keeps packet format simple for MVP (no advanced options initially)
 type Packet struct {
+	// Set by Unmarshal, as signatures cover the packet as it was sent.
+	raw       []byte
+	sigOffset int
+
 	// Required fields (always present)
 	SendStreamID uint32 // Stream ID from sender's perspective
 	RecvStreamID uint32 // Stream ID from receiver's perspective
@@ -161,13 +165,22 @@ func (p *Packet) calculateFromDestinationSize() ([]byte, error) {
 	return stream.Bytes(), nil
 }
 
+// signatureLength returns the length of the packet's signature, which is made
+// with the transient key if there is one. It is 0 if the key type isn't known.
+func (p *Packet) signatureLength() int {
+	if p.Flags&FlagOfflineSignature != 0 && p.OfflineSignature != nil {
+		return signatureLengthForType(int(p.OfflineSignature.TransientSigType))
+	}
+	return getSignatureLength(p.FromDestination)
+}
+
 // calculateSignatureSize returns the signature size if flag is set.
 // Returns the signature length and any error.
 func (p *Packet) calculateSignatureSize() (int, error) {
 	if p.Flags&FlagSignatureIncluded == 0 {
 		return 0, nil
 	}
-	sigLen := getSignatureLength(p.FromDestination)
+	sigLen := p.signatureLength()
 	if sigLen == 0 {
 		return 0, fmt.Errorf("FlagSignatureIncluded set but cannot determine signature length")
 	}
@@ -538,8 +551,11 @@ func (p *Packet) unmarshalSignature(data []byte, offset, optionsEnd int) (int, e
 		return offset, nil
 	}
 
-	sigLen := getSignatureLength(p.FromDestination)
+	sigLen := p.signatureLength()
 	if sigLen == 0 {
+		sigLen = optionsEnd - offset // no FROM, but the signature is the last option
+	}
+	if sigLen <= 0 {
 		return offset, fmt.Errorf("cannot determine signature length (no FROM destination)")
 	}
 	if offset+sigLen > optionsEnd {
@@ -547,6 +563,7 @@ func (p *Packet) unmarshalSignature(data []byte, offset, optionsEnd int) (int, e
 	}
 	p.Signature = make([]byte, sigLen)
 	copy(p.Signature, data[offset:offset+sigLen])
+	p.raw, p.sigOffset = data, offset
 	return offset + sigLen, nil
 }
 
@@ -713,24 +730,6 @@ func (p *Packet) Unmarshal(data []byte) error {
 	return nil
 }
 
-// generateISN generates a random Initial Sequence Number.
-// Per RFC 6528 and I2P streaming spec, ISN should be unpredictable
-// to prevent sequence number attacks.
-//
-// Returns a cryptographically random 32-bit value.
-func generateISN() (uint32, error) {
-	log.Debug("generating initial sequence number")
-	var isn [4]byte
-	_, err := rand.Read(isn[:])
-	if err != nil {
-		log.WithError(err).Debug("failed to generate random ISN")
-		return 0, fmt.Errorf("generate random ISN: %w", err)
-	}
-	isn32 := binary.BigEndian.Uint32(isn[:])
-	log.WithField("isn", isn32).Debug("ISN generated")
-	return isn32, nil
-}
-
 // generateStreamID generates a random stream ID for connection identification.
 // Per I2P streaming spec, stream IDs must be:
 //   - Random (not sequential or predictable)
@@ -813,9 +812,11 @@ func getSignatureLength(dest *go_i2cp.Destination) int {
 	// Get signature type from destination certificate
 	// The destination is encoded as: encryption_key + signing_key + certificate
 	// We need to parse the certificate to extract the signature type
-	sigType := getSignatureTypeFromDestination(dest)
+	return signatureLengthForType(getSignatureTypeFromDestination(dest))
+}
 
-	// Return signature length based on type
+// signatureLengthForType returns the signature length in bytes for a signature type.
+func signatureLengthForType(sigType int) int {
 	switch sigType {
 	case SignatureTypeDSA_SHA1:
 		return 40

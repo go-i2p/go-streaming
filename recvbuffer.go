@@ -32,10 +32,7 @@ func NewBuffer(size int64) (*RecvBuffer, error) {
 	if size <= 0 {
 		return nil, fmt.Errorf("size must be positive")
 	}
-	return &RecvBuffer{
-		data: make([]byte, 0, size),
-		size: size,
-	}, nil
+	return &RecvBuffer{size: size}, nil
 }
 
 // Write appends buf to the buffer. It returns ErrBufferFull without writing
