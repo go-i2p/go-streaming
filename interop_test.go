@@ -467,3 +467,31 @@ func TestDSAPeerSignature(t *testing.T) {
 	assert.False(t, verifySignature(SignatureTypeDSA_SHA1, public.Bytes(), data, signature[:39]))
 	assert.False(t, verifySignature(SignatureTypeDSA_SHA1, make([]byte, 128), data, signature))
 }
+
+// TestDSAOfflineSignature verifies that a destination with a DSA key can vouch
+// for a transient key.
+func TestDSAOfflineSignature(t *testing.T) {
+	key, err := dsa.DSAPrivateKey{}.Generate()
+	require.NoError(t, err)
+	public, err := key.Public()
+	require.NoError(t, err)
+	signer, err := key.NewSigner()
+	require.NoError(t, err)
+
+	// Encryption key, signing key, NULL certificate.
+	wire := append(make([]byte, 256), public.Bytes()...)
+	wire = append(wire, 0, 0, 0)
+	crypto := go_i2cp.NewCrypto()
+	dest, err := go_i2cp.NewDestinationFromMessage(go_i2cp.NewStream(wire), crypto)
+	require.NoError(t, err)
+
+	transient, _, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	offsig := &OfflineSig{Expires: uint32(time.Now().Add(time.Hour).Unix()), TransientSigType: SignatureTypeEd25519, TransientPublicKey: transient}
+	offsig.DestSignature, err = signer.Sign(buildOfflineSignatureData(offsig))
+	require.NoError(t, err)
+	assert.NoError(t, VerifyOfflineSignature(offsig, dest, crypto))
+
+	offsig.Expires++
+	assert.Error(t, VerifyOfflineSignature(offsig, dest, crypto))
+}
