@@ -311,9 +311,9 @@ func buildOfflineSignatureData(offsig *OfflineSig) []byte {
 
 // validateDestSignatureFormat checks that the destination signature has valid format.
 // Returns an error if the signature length is wrong or contains all zeros.
-func validateDestSignatureFormat(destSignature []byte) error {
-	if len(destSignature) != 64 {
-		return fmt.Errorf("invalid dest signature length: expected 64, got %d", len(destSignature))
+func validateDestSignatureFormat(destSignature []byte, dest *go_i2cp.Destination) error {
+	if expected := getSignatureLength(dest); len(destSignature) != expected {
+		return fmt.Errorf("invalid dest signature length: expected %d, got %d", expected, len(destSignature))
 	}
 
 	// Validate signature is not all zeros (basic sanity check)
@@ -360,27 +360,11 @@ func VerifyOfflineSignature(offsig *OfflineSig, dest *go_i2cp.Destination, crypt
 	toSign := buildOfflineSignatureData(offsig)
 
 	// Validate the destination signature format
-	if err := validateDestSignatureFormat(offsig.DestSignature); err != nil {
+	if err := validateDestSignatureFormat(offsig.DestSignature, dest); err != nil {
 		return err
 	}
 
-	// Use the destination's signing public key for verification
-	// The destination contains an Ed25519 signing keypair
-	signingKeyPair := dest.SigningPublicKey()
-	if signingKeyPair == nil {
-		return fmt.Errorf("destination has no signing public key")
-	}
-
-	// Get the raw Ed25519 public key (32 bytes)
-	pubKey := signingKeyPair.PublicKey()
-	if len(pubKey) != ed25519.PublicKeySize {
-		return fmt.Errorf("invalid signing public key size: expected %d, got %d",
-			ed25519.PublicKeySize, len(pubKey))
-	}
-
-	// Verify the signature using the standard library ed25519
-	// The destination signed: Expires || TransientSigType || TransientPublicKey
-	if !ed25519.Verify(pubKey, toSign, offsig.DestSignature) {
+	if !verifyDestinationSignature(dest, toSign, offsig.DestSignature) {
 		return fmt.Errorf("offline signature verification failed: signature does not match")
 	}
 
