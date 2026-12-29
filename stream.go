@@ -1276,7 +1276,7 @@ func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, 
 		session:           l.session,
 		dest:              peerDest,
 		peerOfflineSig:    synPkt.OfflineSignature,
-		localPort:         l.localPort,
+		localPort:         l.connectionPort(synPkt),
 		remotePort:        remotePort,
 		localStreamID:     localStreamID,
 		remoteStreamID:    synPkt.RecvStreamID,
@@ -1478,7 +1478,7 @@ func (l *StreamListener) validateIncomingSYN(synPkt *Packet, remoteDest *go_i2cp
 // and schedules the SYN-ACK in case there is nothing to send with it soon.
 func (l *StreamListener) finalizeIncomingConnection(conn *StreamConn, remotePort uint16) error {
 	if l.manager != nil {
-		l.manager.RegisterConnection(l.localPort, remotePort, conn.dest, conn)
+		l.manager.RegisterConnection(conn.localPort, remotePort, conn.dest, conn)
 		l.manager.inbound.Store(conn.remoteStreamID, conn)
 	}
 
