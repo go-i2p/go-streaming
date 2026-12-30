@@ -219,6 +219,11 @@ type StreamConn struct {
 
 	earlyPackets []*Packet // Packets that arrived before the SYN-ACK
 
+	connecting bool          // Dial returned before the handshake was done
+	synData    []byte        // First data written meanwhile, sent along with the SYN
+	synDataSet chan struct{} // Closed once there is some
+	connectErr error         // Why the handshake failed
+
 	closeReceived bool   // The peer sent a CLOSE
 	closeSeq      uint32 // Its sequence number, everything before it must be read first
 
@@ -469,6 +474,12 @@ func DialWithManager(manager *StreamManager, dest *go_i2cp.Destination, localPor
 	// Register connection with manager BEFORE handshake so SYN-ACK can be routed
 	manager.RegisterConnection(localPort, remotePort, dest, conn)
 
+	if delay := manager.ConnectDelay(); delay > 0 {
+		conn.connecting, conn.synDataSet = true, make(chan struct{})
+		go conn.connectWithData(delay)
+		return conn, nil
+	}
+
 	// Perform handshake
 	if err := performHandshake(conn, DefaultConnectTimeout); err != nil {
 		manager.unregisterConnection(conn)
@@ -603,7 +614,6 @@ func performHandshake(conn *StreamConn, timeout time.Duration) error {
 	if err := conn.sendSYN(); err != nil {
 		return fmt.Errorf("send SYN: %w", err)
 	}
-	conn.setState(StateSynSent)
 
 	if err := completeHandshake(conn, timeout); err != nil {
 		return err
@@ -633,7 +643,7 @@ func (s *StreamConn) finishHandshake() {
 
 // completeHandshake waits for SYN-ACK and sends final ACK.
 func completeHandshake(conn *StreamConn, timeout time.Duration) error {
-	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), timeout)
+	timeoutCtx, timeoutCancel := context.WithTimeout(conn.ctx, timeout)
 	defer timeoutCancel()
 
 	synAck, err := conn.waitForSynAck(timeoutCtx)
@@ -659,9 +669,11 @@ func startConnectionGoroutines(conn *StreamConn) {
 
 // logConnectionEstablished logs info about the established connection.
 func logConnectionEstablished(conn *StreamConn) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
 	log.WithFields(map[string]interface{}{
 		"state":         conn.state.String(),
-		"negotiatedMTU": conn.getNegotiatedMTU(),
+		"negotiatedMTU": conn.getNegotiatedMTULocked(),
 		"rtt":           conn.rtt,
 	}).Info("connection established")
 }
@@ -689,8 +701,70 @@ func (s *StreamConn) sendSYN() error {
 
 	s.logSYNSent(pkt, len(nacks))
 	s.sendSeq++ // SYN consumes one sequence number
+	s.setState(StateSynSent)
 
 	return nil
+}
+
+// connectWithData waits for the first data, but no longer than delay, and then
+// does the handshake.
+func (s *StreamConn) connectWithData(delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-s.synDataSet:
+	case <-timer.C:
+	case <-s.ctx.Done():
+		return
+	}
+
+	err := performHandshake(s, DefaultConnectTimeout)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.connecting = false
+	if err != nil {
+		log.WithError(err).Debug("delayed connect failed")
+		s.connectErr = err
+		s.setState(StateClosed)
+		s.cleanupConnectionLocked()
+		return
+	}
+	if s.closePending {
+		s.closePending = false
+		s.sendCloseIfEstablished()
+	}
+	s.wakeBlockedGoroutines()
+}
+
+// takeSynDataLocked keeps the first data written while connecting for the SYN,
+// and returns how much it took.
+// Must be called with s.mu held.
+func (s *StreamConn) takeSynDataLocked(data []byte) int {
+	if !s.connecting || s.closed || s.state != StateInit || len(s.synData) > 0 || len(data) == 0 {
+		return 0
+	}
+	n := min(len(data), int(s.localMTU), DefaultMTU) // the peer's MTU isn't known yet
+	s.synData = append([]byte(nil), data[:n]...)
+	close(s.synDataSet)
+	return n
+}
+
+// waitForConnectLocked waits until the handshake is done if Dial didn't.
+// Must be called with s.mu held.
+func (s *StreamConn) waitForConnectLocked() error {
+	for s.connecting && !s.closed {
+		if err := s.checkWriteDeadlineLocked(); err != nil {
+			return err
+		}
+		timer, done := s.setupWindowWaitTimer()
+		s.sendCond.Wait()
+		if timer != nil {
+			timer.Stop()
+			close(done)
+		}
+	}
+	return s.connectErr
 }
 
 // generateReplayPreventionNACKs creates the 8-NACK array from destination hash.
@@ -727,6 +801,7 @@ func (s *StreamConn) buildSYNPacket(nacks []uint32) *Packet {
 		MaxPacketSize:   s.localMTU,
 		NACKs:           nacks,
 		FromDestination: s.session.Destination(),
+		Payload:         s.synData,
 	}
 }
 
@@ -1827,15 +1902,24 @@ func (s *StreamConn) Write(data []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	n := s.takeSynDataLocked(data)
+	if n > 0 && n == len(data) {
+		return n, nil
+	}
+	if err := s.waitForConnectLocked(); err != nil {
+		return n, err
+	}
+
 	if err := s.validateWriteStateLocked(); err != nil {
-		return 0, err
+		return n, err
 	}
 
 	if err := s.handleChokeWaitLocked(); err != nil {
-		return 0, err
+		return n, err
 	}
 
-	return s.writeDataLocked(data)
+	written, err := s.writeDataLocked(data[n:])
+	return n + written, err
 }
 
 // writeDataLocked writes data in chunks respecting MTU and window limits.
@@ -1899,6 +1983,9 @@ func (s *StreamConn) writeChunksLocked(data []byte, total, mtu int) (int, error)
 // Returns io.EOF if connection is closed with no data.
 // Must be called with s.mu held.
 func (s *StreamConn) validateReadStateLocked() error {
+	if s.connectErr != nil {
+		return s.connectErr
+	}
 	if s.closed && s.recvBuf.TotalWritten() == 0 {
 		return io.EOF
 	}
@@ -3489,7 +3576,8 @@ func (s *StreamConn) Close() error {
 	log.Info("closing connection")
 
 	switch {
-	case s.state == StateSynRcvd && s.session != nil:
+	case s.state == StateSynRcvd && s.session != nil,
+		s.connecting && (len(s.synData) > 0 || s.state == StateSynSent):
 		s.closePending = true
 		s.lingerLocked()
 	case s.sendCloseIfEstablished():

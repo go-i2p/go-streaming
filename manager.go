@@ -56,6 +56,10 @@ type StreamManager struct {
 	// Per I2P spec: i2p.streaming.profile option
 	profileConfig ProfileConfig
 
+	// How long outgoing connections wait for data to send along with the SYN
+	// Per I2P spec: i2p.streaming.connectDelay option
+	connectDelay time.Duration
+
 	// Packet processing
 	incomingPackets chan *incomingPacket
 	processorCtx    context.Context
@@ -1088,4 +1092,22 @@ func (sm *StreamManager) GetProfile() StreamProfile {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	return sm.profileConfig.Profile
+}
+
+// SetConnectDelay sets how long an outgoing connection waits for its first data
+// before it sends the SYN, which then carries that data. This saves a round
+// trip. DialWithManager returns at once if it is set, and Read and Write report
+// a failed connection. The default is 0: connect at once and wait for it.
+// Per I2P spec: i2p.streaming.connectDelay option.
+func (sm *StreamManager) SetConnectDelay(delay time.Duration) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.connectDelay = delay
+}
+
+// ConnectDelay returns the delay set with SetConnectDelay.
+func (sm *StreamManager) ConnectDelay() time.Duration {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.connectDelay
 }
