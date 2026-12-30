@@ -1,6 +1,7 @@
 package streaming
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -9,6 +10,7 @@ import (
 	"crypto/sha512"
 	"encoding/binary"
 	"io"
+	"syscall"
 	"testing"
 	"time"
 
@@ -235,6 +237,32 @@ func TestDataAroundHandshake(t *testing.T) {
 	got, err := io.ReadAll(conn)
 	require.NoError(t, err)
 	assert.Equal(t, "abcde", string(got))
+}
+
+// TestConnectRefused verifies that connecting ends when the peer answers the SYN
+// with a RESET, as Java I2P does over its connection limits, and that a RESET
+// without a valid signature is ignored.
+func TestConnectRefused(t *testing.T) {
+	manager, conn := newOfflineConn(t)
+	peerKey, err := conn.dest.SigningKeyPair()
+	require.NoError(t, err)
+	conn.setState(StateSynSent)
+	reset := &Packet{SendStreamID: conn.localStreamID, Flags: FlagRESET | FlagSignatureIncluded | FlagFromIncluded, FromDestination: conn.dest}
+	require.NoError(t, SignPacket(reset, peerKey))
+	forged := *reset
+	forged.Signature = make([]byte, len(reset.Signature))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	deliver(t, manager, conn, conn.remotePort, &forged)
+	_, err = conn.waitForSynAck(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	deliver(t, manager, conn, conn.remotePort, reset)
+	_, err = conn.waitForSynAck(ctx)
+	assert.ErrorIs(t, err, syscall.ECONNREFUSED)
 }
 
 // TestDataWithSYN verifies that a listener takes data sent with the SYN, and

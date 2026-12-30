@@ -20,6 +20,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	go_i2cp "github.com/go-i2p/go-i2cp"
@@ -791,6 +792,7 @@ func (s *StreamConn) logSYNSent(pkt *Packet, nackCount int) {
 // waitForSynAck polls for incoming SYN-ACK packet.
 // Reads from recvChan which is populated by handleIncomingPacket.
 // Sends the SYN again, at growing intervals, as either packet may get lost.
+// A peer that doesn't take the connection answers with a RESET.
 func (s *StreamConn) waitForSynAck(ctx context.Context) (*Packet, error) {
 	log.Debug("waiting for SYN-ACK")
 
@@ -809,6 +811,15 @@ func (s *StreamConn) waitForSynAck(ctx context.Context) (*Packet, error) {
 			delay *= 2
 			resend.Reset(delay)
 		case pkt := <-s.recvChan:
+			if pkt.Flags&FlagRESET != 0 {
+				s.mu.Lock()
+				err := s.verifyPeerSignatureLocked(pkt, "RESET")
+				s.mu.Unlock()
+				if err == nil {
+					return nil, fmt.Errorf("refused by the peer: %w", syscall.ECONNREFUSED)
+				}
+				continue
+			}
 			if !s.isSynAckPacket(pkt) {
 				if len(s.earlyPackets) < MaxWindowSize {
 					s.earlyPackets = append(s.earlyPackets, pkt)
