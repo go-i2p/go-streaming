@@ -35,6 +35,7 @@ type StreamManager struct {
 	listeners   sync.Map // map[uint16]*StreamListener
 	connections sync.Map // map[uint32]*StreamConn, keyed by local stream ID
 	inbound     sync.Map // map[uint32]*StreamConn, accepted ones by the peer's stream ID
+	unfinished  sync.Map // map[uint32]*unfinishedConn, keyed by local stream ID
 
 	// Ping/pong handling
 	pingMgr *pingManager
@@ -383,6 +384,39 @@ func (sm *StreamManager) UnregisterConnection(localPort, remotePort uint16, peer
 func (sm *StreamManager) unregisterConnection(c *StreamConn) {
 	sm.connections.CompareAndDelete(c.localStreamID, c)
 	sm.inbound.CompareAndDelete(c.remoteStreamID, c)
+}
+
+// unfinishedConn is a connection that we closed while the peer was still sending.
+// Its packets don't say who sent them, so we have to remember that for a RESET.
+type unfinishedConn struct {
+	dest           *go_i2cp.Destination
+	remoteStreamID uint32
+	resetAt        time.Time // last RESET
+}
+
+// rememberUnfinished keeps what is needed to refuse the data that the peer of a
+// closed connection still sends.
+func (sm *StreamManager) rememberUnfinished(c *StreamConn) {
+	id := c.localStreamID
+	sm.unfinished.Store(id, &unfinishedConn{dest: c.dest, remoteStreamID: c.remoteStreamID})
+	time.AfterFunc(lingerTimeout, func() { sm.unfinished.Delete(id) })
+}
+
+// refuseUnfinished tells the peer of a closed connection to stop sending, and
+// reports whether the packet belongs to one. Plain ACKs need no answer.
+// Must only be called by the packet processor.
+func (sm *StreamManager) refuseUnfinished(pkt *Packet, incoming *incomingPacket) bool {
+	v, ok := sm.unfinished.Load(pkt.SendStreamID)
+	if !ok {
+		return false
+	}
+	c := v.(*unfinishedConn)
+	if pkt.RecvStreamID != c.remoteStreamID || pkt.SequenceNum == 0 || time.Since(c.resetAt) < resetInterval {
+		return true
+	}
+	c.resetAt = time.Now()
+	sm.sendResetPacket(c.dest, c.remoteStreamID, incoming.destPort, incoming.srcPort)
+	return true
 }
 
 // handleIncomingMessage is called by I2CP when messages arrive.
@@ -864,6 +898,9 @@ func (sm *StreamManager) routeToConnection(pkt *Packet, incoming *incomingPacket
 	}
 	if pkt.Flags&FlagRESET != 0 {
 		log.WithField("localPort", incoming.destPort).Debug("RESET for unknown connection")
+		return
+	}
+	if sm.refuseUnfinished(pkt, incoming) {
 		return
 	}
 	log.WithFields(map[string]interface{}{

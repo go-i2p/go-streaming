@@ -390,6 +390,34 @@ func TestCloseWaitsForAcks(t *testing.T) {
 	assert.Error(t, conn.ctx.Err())
 }
 
+// TestResetAfterClose verifies that the peer of a closed connection is told to stop
+// sending, although its packets don't say who sent them.
+func TestResetAfterClose(t *testing.T) {
+	manager, conn := newOfflineConn(t)
+	conn.setState(StateClosing)
+	conn.remoteStreamID = 9
+	conn.trackPacketForRetransmission(&Packet{SequenceNum: 2, Flags: FlagCLOSE}, nil)
+	conn.lingerLocked()
+	require.NoError(t, conn.processPacket(&Packet{AckThrough: 2}))
+
+	v, ok := manager.unfinished.Load(conn.localStreamID)
+	require.True(t, ok)
+	closed := v.(*unfinishedConn)
+	assert.Equal(t, conn.dest, closed.dest)
+
+	send := func(remoteStreamID, seq uint32) time.Time {
+		manager.routeToConnection(&Packet{SendStreamID: conn.localStreamID, RecvStreamID: remoteStreamID, SequenceNum: seq}, &incomingPacket{destPort: conn.localPort})
+		return closed.resetAt
+	}
+	assert.Zero(t, send(9, 0), "a plain ACK needs no answer")
+	assert.Zero(t, send(8, 3), "not from the peer")
+	first := send(9, 3)
+	assert.NotZero(t, first)
+	assert.Equal(t, first, send(9, 4), "one RESET is enough for packets that arrive together")
+	closed.resetAt = first.Add(-resetInterval)
+	assert.True(t, send(9, 3).After(first), "the RESET may be lost")
+}
+
 // TestResendOncePerRTT verifies that many ACKs with the same missing packet
 // make us send it, and reduce the window, only once per round trip.
 func TestResendOncePerRTT(t *testing.T) {
