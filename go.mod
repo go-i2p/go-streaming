@@ -3,10 +3,10 @@ module github.com/go-i2p/go-streaming
 go 1.26.8
 
 require (
-	github.com/go-i2p/common v0.1.70002-0.20261119215643-04ce16da67a0
+	github.com/go-i2p/common v0.1.70002-0.20261229061004-4ad63105f5d8
 	github.com/go-i2p/crypto v0.1.70002-0.20261118201949-96ca77ddd35f
 	github.com/go-i2p/go-i2cp v0.1.70002-0.20261228164016-6c0676aaed9f
-	github.com/go-i2p/logger v0.1.70001
+	github.com/go-i2p/logger v0.1.70002-0.20261228165033-39d2d370badd
 	github.com/stretchr/testify v1.12.1
 )
 
