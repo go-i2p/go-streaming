@@ -216,6 +216,8 @@ type StreamConn struct {
 
 	handshakeData []byte    // The SYN or SYN-ACK we sent, to send it again if it is lost
 	handshakeSent time.Time // When we sent it, zero if we had to send it again
+	synAckTimer   time.Time // When the wait for an answer to our SYN-ACK began
+	synAckResends int       // How often the SYN-ACK was sent again since it got no answer
 
 	earlyPackets []*Packet // Packets that arrived before the SYN-ACK
 
@@ -371,6 +373,10 @@ const (
 	// synResendDelay is how long to wait for a SYN-ACK before the SYN is sent
 	// again. It doubles each time.
 	synResendDelay = 3 * time.Second
+
+	// maxSynAckResends is how often a SYN-ACK is sent again, after 3, 9, 21 and 45
+	// seconds. The connection is given up if there is still no answer then.
+	maxSynAckResends = 4
 
 	// lingerTimeout is how long a closed connection is kept for a peer that
 	// doesn't have everything we sent. Java I2P waits this long too.
@@ -1567,6 +1573,7 @@ func (s *StreamConn) transmitSynAckPacket(pkt *Packet) error {
 		return fmt.Errorf("marshal SYN-ACK: %w", err)
 	}
 	s.handshakeData, s.handshakeSent = data, time.Now()
+	s.synAckTimer = s.handshakeSent
 	if err := s.sendViaI2CP(data); err != nil {
 		return fmt.Errorf("send SYN-ACK message: %w", err)
 	}
@@ -2162,12 +2169,35 @@ func (s *StreamConn) retransmitTimedOutPacketsLocked(timedOutSeqs []uint32) erro
 	return nil
 }
 
+// resendSynAckLocked sends our SYN-ACK again, at growing intervals, until the peer
+// has acknowledged it. The first data may be part of it, and we can't send any
+// other packet before, so the peer would wait forever if it or the ACK got lost.
+// Must be called with s.mu held.
+func (s *StreamConn) resendSynAckLocked() error {
+	if s.handshakeData == nil || time.Since(s.synAckTimer) < synResendDelay<<s.synAckResends {
+		return nil
+	}
+	if s.synAckResends == maxSynAckResends {
+		return fmt.Errorf("no answer to SYN-ACK")
+	}
+	s.synAckResends++
+	s.synAckTimer, s.handshakeSent = time.Now(), time.Time{}
+	if err := s.sendViaI2CP(s.handshakeData); err != nil {
+		log.WithError(err).Warn("failed to send SYN-ACK again")
+	}
+	return nil
+}
+
 // checkRetransmissions scans sent packets for timeouts and retransmits them.
 // Implements exponential backoff per RFC 6298: double RTO on timeout (max 45s per spec).
 // Returns error if max retries (8 per spec) exceeded for any packet.
 func (s *StreamConn) checkRetransmissions() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.state == StateSynRcvd {
+		return s.resendSynAckLocked()
+	}
 
 	// Skip if no RTO calculated yet (need at least one RTT measurement)
 	if s.rto == 0 {
