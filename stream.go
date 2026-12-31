@@ -3424,7 +3424,7 @@ func (s *StreamConn) sendViaI2CPWithTracking(data []byte, seqNum uint32, isDataP
 	// Use message tracking if available
 	var nonce uint32
 	if s.manager != nil && s.manager.msgTracker != nil {
-		nonce = s.manager.msgTracker.TrackMessage(s, seqNum, len(data), isDataPkt)
+		nonce = s.manager.msgTracker.TrackMessage(seqNum, len(data), isDataPkt)
 	}
 
 	if err := s.session.SendMessage(s.dest, 6, s.localPort, s.remotePort, stream, nonce); err != nil {
@@ -3616,70 +3616,6 @@ func (s *StreamConn) sendCloseLocked() error {
 	}
 
 	return s.sendPacketLocked(pkt)
-}
-
-// handleMessageDelivered is called when a message is successfully delivered.
-// This is invoked by the message status tracker when receiving success status.
-func (s *StreamConn) handleMessageDelivered(seqNum uint32) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Remove from sent packets - it's been acknowledged by the network
-	if s.sentPackets != nil {
-		if _, exists := s.sentPackets[seqNum]; exists {
-			delete(s.sentPackets, seqNum)
-			log.WithField("seq", seqNum).Debug("message confirmed delivered by I2CP")
-		}
-	}
-
-	// Could also be used to update RTT estimates based on I2CP delivery time
-	// but we already have streaming-level RTT tracking via ACKs
-}
-
-// handleMessageFailed is called when a message delivery fails.
-// This is invoked by the message status tracker when receiving failure status.
-// If retriable is true, the packet should be retransmitted.
-func (s *StreamConn) handleMessageFailed(seqNum uint32, retriable bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.closed {
-		return
-	}
-
-	log.WithFields(map[string]interface{}{
-		"seq":       seqNum,
-		"retriable": retriable,
-	}).Warn("message delivery failed at I2CP layer")
-
-	if !retriable {
-		// Non-retriable failure - connection may be broken
-		// Mark packet as failed but don't retry (will be handled by timeout)
-		return
-	}
-
-	// Retransmit the failed packet if we still have it
-	if s.sentPackets != nil {
-		if pktInfo, exists := s.sentPackets[seqNum]; exists {
-			pktInfo.retryCount++
-			if pktInfo.retryCount <= MaxRetransmissions {
-				log.WithFields(map[string]interface{}{
-					"seq":        seqNum,
-					"retryCount": pktInfo.retryCount,
-				}).Info("retransmitting packet after I2CP failure")
-
-				// Re-send the stored packet data
-				if err := s.sendViaI2CP(pktInfo.data); err != nil {
-					log.WithError(err).WithField("seq", seqNum).Warn("retransmission failed")
-				}
-			} else {
-				log.WithFields(map[string]interface{}{
-					"seq":        seqNum,
-					"retryCount": pktInfo.retryCount,
-				}).Warn("max retransmissions exceeded for I2CP failure")
-			}
-		}
-	}
 }
 
 // LocalAddr returns the local network address.

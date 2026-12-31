@@ -1,10 +1,13 @@
 package streaming
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
 	go_i2cp "github.com/go-i2p/go-i2cp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestMessageStatusTrackerBasic tests basic tracker operations.
@@ -43,7 +46,7 @@ func TestMessageStatusTrackerNonceGeneration(t *testing.T) {
 func TestMessageStatusTrackerTrackMessage(t *testing.T) {
 	tracker := newMessageStatusTracker(nil)
 
-	nonce := tracker.TrackMessage(nil, 100, 1024, true)
+	nonce := tracker.TrackMessage(100, 1024, true)
 	if nonce == 0 {
 		t.Error("expected non-zero nonce")
 	}
@@ -62,7 +65,7 @@ func TestMessageStatusTrackerTrackMessage(t *testing.T) {
 func TestMessageStatusTrackerHandleSuccess(t *testing.T) {
 	tracker := newMessageStatusTracker(nil)
 
-	nonce := tracker.TrackMessage(nil, 100, 1024, true)
+	nonce := tracker.TrackMessage(100, 1024, true)
 
 	// Simulate success status
 	tracker.HandleStatus(nonce, go_i2cp.MSG_STATUS_GUARANTEED_SUCCESS, 1024, nonce)
@@ -81,7 +84,7 @@ func TestMessageStatusTrackerHandleSuccess(t *testing.T) {
 func TestMessageStatusTrackerHandleFailure(t *testing.T) {
 	tracker := newMessageStatusTracker(nil)
 
-	nonce := tracker.TrackMessage(nil, 100, 1024, true)
+	nonce := tracker.TrackMessage(100, 1024, true)
 
 	// Simulate failure status
 	tracker.HandleStatus(nonce, go_i2cp.MSG_STATUS_GUARANTEED_FAILURE, 0, nonce)
@@ -115,7 +118,7 @@ func TestMessageStatusTrackerCleanupExpired(t *testing.T) {
 	tracker := newMessageStatusTracker(nil)
 
 	// Track a message
-	tracker.TrackMessage(nil, 100, 1024, true)
+	tracker.TrackMessage(100, 1024, true)
 
 	if tracker.PendingCount() != 1 {
 		t.Errorf("expected 1 pending, got %d", tracker.PendingCount())
@@ -142,7 +145,7 @@ func TestMessageStatusTrackerClear(t *testing.T) {
 	tracker := newMessageStatusTracker(nil)
 
 	for i := 0; i < 10; i++ {
-		tracker.TrackMessage(nil, uint32(i), 1024, true)
+		tracker.TrackMessage(uint32(i), 1024, true)
 	}
 
 	if tracker.PendingCount() != 10 {
@@ -164,7 +167,7 @@ func TestMessageStatusTrackerConcurrent(t *testing.T) {
 	// Concurrent writers
 	go func() {
 		for i := 0; i < 100; i++ {
-			tracker.TrackMessage(nil, uint32(i), 1024, true)
+			tracker.TrackMessage(uint32(i), 1024, true)
 		}
 		done <- struct{}{}
 	}()
@@ -249,14 +252,14 @@ func TestMessageStatsFields(t *testing.T) {
 
 	// Send some messages
 	for i := 0; i < 5; i++ {
-		nonce := tracker.TrackMessage(nil, uint32(i), 1024, true)
+		nonce := tracker.TrackMessage(uint32(i), 1024, true)
 		// Mark as delivered
 		tracker.HandleStatus(nonce, go_i2cp.MSG_STATUS_GUARANTEED_SUCCESS, 1024, nonce)
 	}
 
 	// Send some that fail
 	for i := 5; i < 8; i++ {
-		nonce := tracker.TrackMessage(nil, uint32(i), 1024, true)
+		nonce := tracker.TrackMessage(uint32(i), 1024, true)
 		tracker.HandleStatus(nonce, go_i2cp.MSG_STATUS_GUARANTEED_FAILURE, 0, nonce)
 	}
 
@@ -276,7 +279,7 @@ func TestMessageStatsFields(t *testing.T) {
 func TestMessageDeliveryTime(t *testing.T) {
 	tracker := newMessageStatusTracker(nil)
 
-	nonce := tracker.TrackMessage(nil, 100, 1024, true)
+	nonce := tracker.TrackMessage(100, 1024, true)
 
 	// Wait a bit to get measurable delivery time
 	time.Sleep(10 * time.Millisecond)
@@ -306,12 +309,9 @@ func TestPendingMessageInfo(t *testing.T) {
 	info := &pendingMessageInfo{
 		nonce:       12345,
 		seqNum:      100,
-		conn:        nil,
 		sentAt:      time.Now(),
 		payloadSize: 1024,
 		isDataPkt:   true,
-		retryCount:  0,
-		maxRetries:  3,
 	}
 
 	if info.nonce != 12345 {
@@ -323,4 +323,81 @@ func TestPendingMessageInfo(t *testing.T) {
 	if !info.isDataPkt {
 		t.Error("expected isDataPkt to be true")
 	}
+}
+
+// TestStatusMatchesNonce verifies that a status is matched by our nonce, not by
+// the router's own message number, which is another message's nonce here.
+func TestStatusMatchesNonce(t *testing.T) {
+	tracker := newMessageStatusTracker(nil)
+	first := tracker.TrackMessage(1, 1024, true)
+	second := tracker.TrackMessage(2, 1024, true)
+
+	tracker.HandleStatus(first, go_i2cp.MSG_STATUS_GUARANTEED_SUCCESS, 1024, second)
+	assert.Contains(t, tracker.pendingMessages, first)
+	assert.NotContains(t, tracker.pendingMessages, second)
+}
+
+// TestStatusKeepsPacket verifies that a packet stays until the peer acknowledges
+// it, whatever the router reports, and that the ACK wakes a waiting writer.
+func TestStatusKeepsPacket(t *testing.T) {
+	for _, status := range []go_i2cp.SessionMessageStatus{
+		go_i2cp.MSG_STATUS_ACCEPTED,
+		go_i2cp.MSG_STATUS_GUARANTEED_SUCCESS,
+		go_i2cp.MSG_STATUS_GUARANTEED_FAILURE,
+		go_i2cp.MSG_STATUS_NO_LOCAL_TUNNELS,
+		go_i2cp.MSG_STATUS_NO_LEASESET,
+		go_i2cp.MSG_STATUS_MESSAGE_EXPIRED,
+	} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			manager, conn := newOfflineConn(t)
+			conn.setState(StateEstablished)
+			conn.cwnd = 1
+			_ = conn.sendPacketLocked(&Packet{SequenceNum: 1, Payload: []byte("x")})
+			nonce := manager.msgTracker.nextNonce
+			manager.handleMessageStatus(nil, nonce, status, 1, nonce)
+			require.Contains(t, conn.sentPackets, uint32(1))
+			assert.Zero(t, conn.sentPackets[1].retryCount)
+
+			woken := make(chan error, 1)
+			conn.mu.Lock()
+			go func() {
+				conn.mu.Lock()
+				defer conn.mu.Unlock()
+				woken <- conn.waitForWindowSpace(0)
+			}()
+			conn.mu.Unlock()
+			require.NoError(t, conn.processPacket(&Packet{AckThrough: 1}))
+			assert.Empty(t, conn.sentPackets)
+			select {
+			case err := <-woken:
+				assert.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the writer still waits")
+			}
+		})
+	}
+}
+
+// TestAcceptedIsNotFinal verifies that the status after "accepted" still counts.
+func TestAcceptedIsNotFinal(t *testing.T) {
+	tracker := newMessageStatusTracker(nil)
+	nonce := tracker.TrackMessage(1, 1024, true)
+
+	tracker.HandleStatus(7, go_i2cp.MSG_STATUS_ACCEPTED, 1024, nonce)
+	assert.Equal(t, 1, tracker.PendingCount())
+	tracker.HandleStatus(7, go_i2cp.MSG_STATUS_NO_LOCAL_TUNNELS, 1024, nonce)
+	assert.Zero(t, tracker.PendingCount())
+	assert.Zero(t, tracker.GetStats().TotalDelivered)
+	assert.Equal(t, uint64(1), tracker.GetStats().TotalFailed)
+}
+
+// TestRouterWithoutStatuses verifies that messages don't pile up if the router
+// never reports a status.
+func TestRouterWithoutStatuses(t *testing.T) {
+	tracker := newMessageStatusTracker(nil)
+	for range maxPendingMessages + 10 {
+		tracker.TrackMessage(1, 1024, true)
+	}
+	assert.Equal(t, maxPendingMessages, tracker.PendingCount())
+	assert.Equal(t, uint64(10), tracker.GetStats().TotalExpired)
 }
