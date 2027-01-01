@@ -20,6 +20,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	go_i2cp "github.com/go-i2p/go-i2cp"
@@ -305,9 +306,11 @@ type StreamConn struct {
 	writeDeadline time.Time
 
 	// Inactivity timeout detection per I2P streaming spec
-	// Default: 90 seconds. Action: send duplicate ACK.
+	// Default: 90 seconds. Action: send an empty packet that the peer has to acknowledge.
 	lastActivity      time.Time     // Last time data was sent or received
 	inactivityTimeout time.Duration // Inactivity timeout duration (0 = disabled)
+	keepaliveSeq      uint32        // Last packet that only asked for an ACK, 0 if none
+	lostErr           error         // Set if the peer stopped answering
 
 	// Profile configuration per I2P streaming spec
 	// Per spec: i2p.streaming.profile option (1=bulk, 2=interactive)
@@ -392,6 +395,9 @@ const (
 
 	// InactivityCheckInterval is how often the inactivity timer checks for timeout.
 	InactivityCheckInterval = 10 * time.Second
+
+	// initialRTO is the retransmission timeout until the RTT is known.
+	initialRTO = 9 * time.Second
 
 	// MinRTO is the minimum retransmission timeout.
 	// Per I2P streaming spec: MIN_RESEND_DELAY = 100ms.
@@ -527,7 +533,7 @@ func initializeStreamConn(session *go_i2cp.Session, manager *StreamManager, dest
 		cwnd:              DefaultWindowSize, // Congestion window starts at 6
 		ssthresh:          MaxWindowSize,     // Slow start threshold at max (128 packets)
 		rtt:               8 * time.Second,   // Initial RTT estimate
-		rto:               9 * time.Second,   // Initial RTO per spec
+		rto:               initialRTO,
 		recvBuf:           recvBuf,
 		recvChan:          make(chan *Packet, 2*MaxWindowSize), // Buffer for incoming packets
 		errChan:           make(chan error, 1),
@@ -1286,7 +1292,7 @@ func (l *StreamListener) initConnectionState(synPkt *Packet, remotePort uint16, 
 		cwnd:              DefaultWindowSize, // Congestion window starts at 6
 		ssthresh:          MaxWindowSize,
 		rtt:               8 * time.Second,
-		rto:               9 * time.Second,
+		rto:               initialRTO,
 		recvBuf:           recvBuf,
 		recvChan:          make(chan *Packet, 2*MaxWindowSize),
 		errChan:           make(chan error, 1),
@@ -1790,6 +1796,9 @@ func (s *StreamConn) sendDataChunk(chunk []byte) error {
 	if s.state == StateSynRcvd {
 		return s.sendSynAckLocked(chunk)
 	}
+	if len(chunk) > 0 {
+		s.resendKeepaliveLocked()
+	}
 	pkt := &Packet{
 		SendStreamID: s.remoteStreamID,
 		RecvStreamID: s.localStreamID,
@@ -1900,6 +1909,9 @@ func (s *StreamConn) writeChunksLocked(data []byte, total, mtu int) (int, error)
 // Must be called with s.mu held.
 func (s *StreamConn) validateReadStateLocked() error {
 	if s.closed && s.recvBuf.TotalWritten() == 0 {
+		if s.lostErr != nil {
+			return s.lostErr
+		}
 		return io.EOF
 	}
 	return nil
@@ -2086,6 +2098,11 @@ func (s *StreamConn) retransmitTimer() {
 			if err := s.checkRetransmissions(); err != nil {
 				// Fatal error (max retries exceeded) - close connection
 				log.WithError(err).Error("retransmission failed, closing connection")
+				s.mu.Lock()
+				if !s.closed {
+					s.lostErr = fmt.Errorf("the peer stopped answering: %w", syscall.ETIMEDOUT)
+				}
+				s.mu.Unlock()
 				s.Close()
 				s.abort()
 				return
@@ -2185,7 +2202,7 @@ func (s *StreamConn) checkRetransmissions() error {
 
 // inactivityTimer periodically checks for connection inactivity and sends keepalive.
 // Per I2P streaming spec (i2p.streaming.inactivityTimeout), default is 90 seconds.
-// The default inactivity action is to send a duplicate ACK as a keepalive.
+// The inactivity action is to send a packet that the peer has to acknowledge.
 // Runs until connection closes.
 func (s *StreamConn) inactivityTimer() {
 	log.Debug("inactivity timer started")
@@ -2205,14 +2222,20 @@ func (s *StreamConn) inactivityTimer() {
 }
 
 // checkInactivity checks if the connection has been inactive for too long.
-// If inactive beyond the timeout, sends a duplicate ACK as a keepalive.
-// This is per I2P streaming spec: i2p.streaming.inactivityAction = 1 (send duplicate ACK).
+// If so, it sends an empty packet with a sequence number, as Java I2P does. The peer
+// has to acknowledge it, even if its application has nothing to send for hours. If
+// the peer is gone, the retransmission timer gives up after MaxRetransmissions.
 func (s *StreamConn) checkInactivity() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	// Skip if inactivity timeout is disabled or connection not established
 	if s.inactivityTimeout == 0 || s.state != StateEstablished || s.closed {
+		return
+	}
+
+	// Packets that wait for an ACK find out by themselves if the peer is gone
+	if len(s.sentPackets) > 0 {
 		return
 	}
 
@@ -2225,17 +2248,36 @@ func (s *StreamConn) checkInactivity() {
 	log.WithFields(map[string]interface{}{
 		"inactive": inactiveDuration,
 		"timeout":  s.inactivityTimeout,
-	}).Debug("inactivity timeout reached - sending keepalive ACK")
+	}).Debug("inactivity timeout reached - asking the peer for an ACK")
 
-	// Send a duplicate ACK as keepalive (i2p.streaming.inactivityAction = 1)
-	// This signals we're still alive without consuming sequence numbers
-	if err := s.sendAckLocked(); err != nil {
-		log.WithError(err).Warn("failed to send keepalive ACK")
+	// The path may have changed since the last packet, so the RTT may be longer now
+	s.rto = max(s.rto, initialRTO)
+	s.keepaliveSeq = s.sendSeq
+	if err := s.sendDataChunk(nil); err != nil {
+		log.WithError(err).Warn("failed to send keepalive packet")
+		s.sendSeq++ // it is sent again like a lost one
+	}
+	s.lastActivity = time.Now()
+}
+
+// resendKeepaliveLocked sends an unanswered keepalive packet again before new data.
+// The peer keeps back the data until it has both, and the retransmission timer may
+// be far apart by now.
+// Must be called with s.mu held.
+func (s *StreamConn) resendKeepaliveLocked() {
+	info, unanswered := s.sentPackets[s.keepaliveSeq]
+	if s.keepaliveSeq == 0 || !unanswered {
 		return
 	}
-
-	// Update lastActivity after sending keepalive
-	s.lastActivity = time.Now()
+	info.retryCount = 0
+	if err := s.retransmitPacketLocked(s.keepaliveSeq); err != nil {
+		log.WithError(err).Warn("failed to send keepalive packet again")
+	}
+	s.keepaliveSeq = 0
+	s.rto = initialRTO
+	if s.srtt > 0 {
+		s.calculateRTO()
+	}
 }
 
 // SetInactivityTimeout sets the inactivity timeout for the connection.
@@ -3380,9 +3422,9 @@ func (s *StreamConn) sendPacketLocked(pkt *Packet) error {
 }
 
 // trackPacketForRetransmission stores data packets for potential retransmission on NACK.
-// Only tracks packets the peer acknowledges: data packets and the CLOSE.
+// Only tracks packets the peer acknowledges: those with a sequence number.
 func (s *StreamConn) trackPacketForRetransmission(pkt *Packet, data []byte) {
-	if len(pkt.Payload) == 0 && pkt.Flags&FlagCLOSE == 0 {
+	if len(pkt.Payload) == 0 && pkt.Flags&FlagCLOSE == 0 && pkt.SequenceNum == 0 {
 		return
 	}
 	if s.sentPackets == nil {
