@@ -1,10 +1,12 @@
 package streaming
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	go_i2cp "github.com/go-i2p/go-i2cp"
@@ -58,6 +60,7 @@ type StreamManager struct {
 
 	// Packet processing
 	incomingPackets chan *incomingPacket
+	incomingBytes   atomic.Int64 // payload bytes in incomingPackets
 	processorCtx    context.Context
 	processorCancel context.CancelFunc
 	processorWg     sync.WaitGroup
@@ -79,6 +82,14 @@ type lookupResult struct {
 	dest    *go_i2cp.Destination
 	ready   chan struct{}
 }
+
+// Limits of the packets that wait for the packet processor. On a slow or busy
+// computer whole windows of many streams arrive before it gets to run. What is
+// dropped here has already crossed the network and is sent again seconds later.
+const (
+	maxIncomingPackets = 4096
+	maxIncomingBytes   = 8 << 20
+)
 
 // incomingPacket represents a received I2CP message
 type incomingPacket struct {
@@ -179,7 +190,7 @@ func newStreamManagerBase(client *go_i2cp.Client) *StreamManager {
 
 	sm := &StreamManager{
 		client:          client,
-		incomingPackets: make(chan *incomingPacket, 100),
+		incomingPackets: make(chan *incomingPacket, maxIncomingPackets),
 		sessionReady:    make(chan struct{}, 1), // Buffered: prevents race if callback fires before select
 		leaseSetReady:   make(chan struct{}),    // Non-buffered: signal can only fire once via sync.Once
 		processorCtx:    ctx,
@@ -421,19 +432,27 @@ func (sm *StreamManager) handleIncomingMessage(
 		"payloadLen": len(payload.Bytes()),
 	}).Debug("received streaming message")
 
+	size := int64(payload.Len())
+	if sm.incomingBytes.Add(size) > maxIncomingBytes {
+		sm.incomingBytes.Add(-size)
+		log.WithField("destPort", destPort).Warn("too much data in the incoming packet queue, dropping packet")
+		return
+	}
+
 	// Queue for processing by packet dispatcher
 	packet := &incomingPacket{
 		protocol: protocol,
 		srcDest:  srcDest,
 		srcPort:  srcPort,
 		destPort: destPort,
-		payload:  payload.Bytes(),
+		payload:  bytes.Clone(payload.Bytes()), // go-i2cp unpacks into a 64 KB buffer
 	}
 
 	select {
 	case sm.incomingPackets <- packet:
 		// Queued successfully
 	default:
+		sm.incomingBytes.Add(-size)
 		log.WithField("destPort", destPort).Warn("incoming packet queue full, dropping packet")
 	}
 }
@@ -590,6 +609,7 @@ func (sm *StreamManager) processPackets() {
 			return
 
 		case packet := <-sm.incomingPackets:
+			sm.incomingBytes.Add(-int64(len(packet.payload)))
 			sm.dispatchPacket(packet)
 		}
 	}
