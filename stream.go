@@ -376,6 +376,9 @@ const (
 	// doesn't have everything we sent. Java I2P waits this long too.
 	lingerTimeout = 5 * time.Minute
 
+	// resetInterval is the least time between two RESETs for a closed connection.
+	resetInterval = time.Second
+
 	// maxTimeoutResends is how many packets are resent at once after a timeout.
 	maxTimeoutResends = 16
 
@@ -2294,6 +2297,9 @@ func (s *StreamConn) processPacket(pkt *Packet) error {
 	s.logProcessingPacket(pkt)
 	err := s.dispatchPacketByFlags(pkt)
 	if s.lingering && !s.closePending && len(s.sentPackets) == 0 {
+		if !s.closeReceived && !s.cleanupDone && s.manager != nil {
+			s.manager.rememberUnfinished(s)
+		}
 		s.setState(StateClosed)
 		s.cleanupConnectionLocked()
 	}
