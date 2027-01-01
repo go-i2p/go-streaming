@@ -29,17 +29,23 @@ func newTestStreamConnForRetransmit(t *testing.T) *StreamConn {
 func TestSentPacketTracking(t *testing.T) {
 	tests := []struct {
 		name          string
+		sequenceNum   uint32
 		hasPayload    bool
 		expectTracked bool
 	}{
 		{
 			name:          "data packet is tracked",
+			sequenceNum:   1,
 			hasPayload:    true,
 			expectTracked: true,
 		},
 		{
-			name:          "control packet not tracked",
-			hasPayload:    false,
+			name:          "empty packet with a sequence number is tracked",
+			sequenceNum:   1,
+			expectTracked: true,
+		},
+		{
+			name:          "plain ACK not tracked",
 			expectTracked: false,
 		},
 	}
@@ -50,8 +56,7 @@ func TestSentPacketTracking(t *testing.T) {
 
 			// Create packet with or without payload
 			pkt := &Packet{
-				SequenceNum: 1,
-				Flags:       FlagSYN,
+				SequenceNum: tt.sequenceNum,
 			}
 			if tt.hasPayload {
 				pkt.Payload = []byte("test data")
