@@ -274,6 +274,8 @@ type StreamConn struct {
 	outOfOrderPackets map[uint32]*Packet  // Buffered packets received out of order
 	nackList          map[uint32]struct{} // Sequence numbers we haven't received yet (for NACK field)
 	// Using map for O(1) lookup and removal operations
+	nackTimer     *time.Timer // Reports missing packets again if nothing arrives
+	nacksRepeated int         // How often it did since the last packet
 
 	// Sent packet tracking for retransmission on NACK reception
 	// Maps sequence number to sent packet info for unacknowledged packets
@@ -381,6 +383,18 @@ const (
 
 	// synAckDelay is how long a SYN-ACK waits for data to take along.
 	synAckDelay = 100 * time.Millisecond
+
+	// lostDelay is how long after the last packet a missing one is reported again.
+	// Until then it may only have been overtaken.
+	lostDelay = 240 * time.Millisecond
+
+	// nacksPerRound is how many ACKs in a row, nackDelay apart, report a missing
+	// packet. Java I2P sends it again after the third, others need fewer.
+	// maxNackRounds is how often that is repeated, at growing intervals, if
+	// nothing arrives.
+	nackDelay     = 120 * time.Millisecond
+	nacksPerRound = 3
+	maxNackRounds = 5
 
 	// DefaultHandshakeTimeout is the timeout for waiting for SYN-ACK response.
 	DefaultHandshakeTimeout = 30 * time.Second
@@ -797,6 +811,11 @@ func (s *StreamConn) waitForSynAck(ctx context.Context) (*Packet, error) {
 	delay := synResendDelay
 	resend := time.NewTimer(delay)
 	defer resend.Stop()
+	nack := time.NewTimer(lostDelay) // reports a lost SYN-ACK
+	nack.Stop()
+	defer nack.Stop()
+	var peerID uint32
+	nacksLeft := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -808,10 +827,22 @@ func (s *StreamConn) waitForSynAck(ctx context.Context) (*Packet, error) {
 			}
 			delay *= 2
 			resend.Reset(delay)
+		case <-nack.C:
+			if err := s.sendSynAckNACK(peerID); err != nil {
+				log.WithError(err).Warn("failed to report lost SYN-ACK")
+			}
+			if nacksLeft--; nacksLeft > 0 {
+				nack.Reset(nackDelay)
+			}
 		case pkt := <-s.recvChan:
 			if !s.isSynAckPacket(pkt) {
 				if len(s.earlyPackets) < MaxWindowSize {
 					s.earlyPackets = append(s.earlyPackets, pkt)
+				}
+				// The peer answers, but its SYN-ACK is late or lost.
+				if pkt.RecvStreamID != 0 && nacksLeft == 0 {
+					peerID, nacksLeft = pkt.RecvStreamID, nacksPerRound
+					nack.Reset(lostDelay)
 				}
 				continue
 			}
@@ -823,6 +854,33 @@ func (s *StreamConn) waitForSynAck(ctx context.Context) (*Packet, error) {
 			}
 		}
 	}
+}
+
+// sendSynAckNACK tells the peer that its SYN-ACK is missing. Java I2P and i2pd
+// would send it again only after 9 seconds. The packets before the SYN-ACK are not
+// signed, so nothing they say is kept.
+func (s *StreamConn) sendSynAckNACK(peerID uint32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sendPacketLocked(s.synAckNACK(peerID))
+}
+
+func (s *StreamConn) synAckNACK(peerID uint32) *Packet {
+	have := make(map[uint32]bool)
+	highest := uint32(0)
+	for _, pkt := range s.earlyPackets {
+		if pkt.SequenceNum <= MaxWindowSize {
+			have[pkt.SequenceNum] = true
+			highest = max(highest, pkt.SequenceNum)
+		}
+	}
+	nacks := []uint32{0}
+	for seq := uint32(1); seq < highest; seq++ {
+		if !have[seq] {
+			nacks = append(nacks, seq)
+		}
+	}
+	return &Packet{SendStreamID: peerID, RecvStreamID: s.localStreamID, AckThrough: highest, NACKs: nacks}
 }
 
 // isSynAckPacket checks if the packet is a SYN-ACK response.
@@ -2865,6 +2923,7 @@ func (s *StreamConn) handleBufferFullLocked(pkt *Packet, seq uint32) error {
 		return nil
 	}
 	s.outOfOrderPackets[seq] = pkt
+	s.removeFromNACKListLocked(seq)
 
 	if !s.sendingChoke {
 		if err := s.sendChokeSignalLocked(); err != nil {
@@ -2969,6 +3028,40 @@ func (s *StreamConn) handleOutOfOrderPacketLocked(pkt *Packet, seq uint32) error
 // Handles in-sequence, duplicate, and out-of-order packets.
 // Must be called with s.mu held.
 func (s *StreamConn) handleDataLocked(pkt *Packet) error {
+	err := s.handlePayloadLocked(pkt)
+	if len(s.nackList) > 0 && !s.cleanupDone {
+		s.nacksRepeated = 0
+		if s.nackTimer == nil {
+			s.nackTimer = time.AfterFunc(lostDelay, s.repeatNACKs)
+		} else {
+			s.nackTimer.Reset(lostDelay)
+		}
+	}
+	return err
+}
+
+// repeatNACKs reports missing packets again. Without it, a peer whose last packets
+// got lost hears of them too rarely and waits up to 9 seconds.
+func (s *StreamConn) repeatNACKs() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cleanupDone || len(s.nackList) == 0 {
+		return
+	}
+	if err := s.sendAckLocked(); err != nil {
+		log.WithError(err).Warn("failed to report missing packets")
+	}
+	s.nacksRepeated++
+	switch round := s.nacksRepeated / nacksPerRound; {
+	case s.nacksRepeated%nacksPerRound != 0:
+		s.nackTimer.Reset(nackDelay)
+	case round < maxNackRounds:
+		s.nackTimer.Reset(max(s.srtt*3/2, 500*time.Millisecond) << (round - 1))
+	}
+}
+
+// handlePayloadLocked must be called with s.mu held.
+func (s *StreamConn) handlePayloadLocked(pkt *Packet) error {
 	if s.outOfOrderPackets == nil {
 		s.outOfOrderPackets = make(map[uint32]*Packet)
 	}
@@ -3545,6 +3638,9 @@ func (s *StreamConn) cleanupConnectionLocked() {
 		return
 	}
 	s.cleanupDone = true
+	if s.nackTimer != nil {
+		s.nackTimer.Stop()
+	}
 	// Save TCB data before cleanup (RFC 2140 control block sharing)
 	// This allows subsequent connections to same peer to benefit from learned RTT/window
 	if s.manager != nil && s.manager.tcbCache != nil && s.dest != nil {
