@@ -435,6 +435,32 @@ func TestNothingOvertakesSynAck(t *testing.T) {
 	assert.False(t, conn.closePending)
 }
 
+// TestResendSynAck verifies that an accepted connection sends its SYN-ACK again
+// until the peer has acknowledged it, and gives up after a while.
+func TestResendSynAck(t *testing.T) {
+	_, conn := newOfflineConn(t)
+	conn.setState(StateSynRcvd)
+	conn.handshakeData = []byte("SYN-ACK")
+	expire := func() { conn.synAckTimer = time.Now().Add(-synResendDelay << conn.synAckResends) }
+
+	conn.synAckTimer = time.Now()
+	require.NoError(t, conn.checkRetransmissions())
+	assert.Zero(t, conn.synAckResends, "too early")
+
+	for i := range maxSynAckResends {
+		expire()
+		require.NoError(t, conn.checkRetransmissions())
+		require.Equal(t, i+1, conn.synAckResends)
+		require.NoError(t, conn.checkRetransmissions())
+		require.Equal(t, i+1, conn.synAckResends, "must wait longer each time")
+	}
+	expire()
+	require.Error(t, conn.checkRetransmissions())
+
+	require.NoError(t, conn.processPacket(&Packet{SendStreamID: conn.localStreamID}))
+	require.NoError(t, conn.checkRetransmissions(), "acknowledged")
+}
+
 // TestTimeoutResendsOldest verifies that a timeout does not resend the whole
 // window at once.
 func TestTimeoutResendsOldest(t *testing.T) {
