@@ -8,9 +8,16 @@ import (
 	go_i2cp "github.com/go-i2p/go-i2cp"
 )
 
-// messageStatusTracker tracks outgoing messages and their delivery status.
-// It correlates I2CP message nonces to streaming packet sequence numbers,
-// enabling reliable delivery tracking and retransmission on failure.
+// maxPendingMessages limits the messages waiting for a status, as a router may
+// never send one.
+const maxPendingMessages = 4096
+
+// messageStatusTracker counts what the router reports about outgoing messages.
+// It correlates I2CP message nonces to streaming packet sequence numbers.
+//
+// A status never changes a connection: "success" only means that the router sent
+// the message, so the packet stays until the peer acknowledges it. After a failure
+// the retransmission timer sends it again, when the router had time to recover.
 type messageStatusTracker struct {
 	mu sync.RWMutex
 
@@ -29,14 +36,11 @@ type messageStatusTracker struct {
 
 // pendingMessageInfo tracks a single outgoing message awaiting status.
 type pendingMessageInfo struct {
-	nonce       uint32      // I2CP message nonce
-	seqNum      uint32      // Streaming packet sequence number
-	conn        *StreamConn // Connection that sent the packet
-	sentAt      time.Time   // When the message was sent
-	payloadSize int         // Payload size for stats
-	isDataPkt   bool        // True if this is a data packet (vs control)
-	retryCount  int         // Number of retries so far
-	maxRetries  int         // Maximum retries before giving up
+	nonce       uint32    // I2CP message nonce
+	seqNum      uint32    // Streaming packet sequence number
+	sentAt      time.Time // When the message was sent
+	payloadSize int       // Payload size for stats
+	isDataPkt   bool      // True if this is a data packet (vs control)
 }
 
 // MessageStats tracks message delivery statistics.
@@ -44,7 +48,7 @@ type MessageStats struct {
 	TotalSent         uint64 // Total messages sent
 	TotalDelivered    uint64 // Messages with success status
 	TotalFailed       uint64 // Messages with failure status
-	TotalRetried      uint64 // Messages retried after failure
+	TotalRetried      uint64 // Always 0, the retransmission timer resends packets
 	TotalExpired      uint64 // Messages expired without status
 	AvgDeliveryTimeMs int64  // Average delivery time in milliseconds
 	LastDeliveryMs    int64  // Last delivery time in milliseconds
@@ -66,22 +70,23 @@ func (t *messageStatusTracker) GenerateNonce() uint32 {
 
 // TrackMessage registers a message for status tracking.
 // Returns the nonce to use when sending via I2CP.
-func (t *messageStatusTracker) TrackMessage(conn *StreamConn, seqNum uint32, payloadSize int, isDataPkt bool) uint32 {
+func (t *messageStatusTracker) TrackMessage(seqNum uint32, payloadSize int, isDataPkt bool) uint32 {
 	nonce := t.GenerateNonce()
 
 	info := &pendingMessageInfo{
 		nonce:       nonce,
 		seqNum:      seqNum,
-		conn:        conn,
 		sentAt:      time.Now(),
 		payloadSize: payloadSize,
 		isDataPkt:   isDataPkt,
-		retryCount:  0,
-		maxRetries:  3, // Default max retries
 	}
 
 	t.mu.Lock()
 	t.pendingMessages[nonce] = info
+	if _, unanswered := t.pendingMessages[nonce-maxPendingMessages]; unanswered {
+		delete(t.pendingMessages, nonce-maxPendingMessages)
+		atomic.AddUint64(&t.stats.TotalExpired, 1)
+	}
 	atomic.AddUint64(&t.stats.TotalSent, 1)
 	t.mu.Unlock()
 
@@ -96,28 +101,33 @@ func (t *messageStatusTracker) TrackMessage(conn *StreamConn, seqNum uint32, pay
 }
 
 // HandleStatus processes a message status update from I2CP.
-// This is called from StreamManager.handleMessageStatus.
+// This is called from StreamManager.handleMessageStatus. The router numbers
+// messages itself in messageId, only the nonce is ours.
 func (t *messageStatusTracker) HandleStatus(messageId uint32, status go_i2cp.SessionMessageStatus, size, nonce uint32) {
 	t.mu.Lock()
-	info, exists := t.pendingMessages[messageId]
+	info, exists := t.pendingMessages[nonce]
 	if !exists {
 		t.mu.Unlock()
 		// Message not tracked - might be using nonce=0 (legacy) or already processed
 		log.WithFields(map[string]interface{}{
 			"messageId": messageId,
+			"nonce":     nonce,
 			"status":    uint8(status),
 		}).Debug("received status for untracked message")
 		return
 	}
-	delete(t.pendingMessages, messageId)
+	final := status != go_i2cp.MSG_STATUS_ACCEPTED
+	if final {
+		delete(t.pendingMessages, nonce)
+	}
 	t.mu.Unlock()
 
 	deliveryTime := time.Since(info.sentAt)
 
 	// Categorize the status using go-i2cp helpers
-	if go_i2cp.IsMessageStatusSuccess(status) {
+	if final && go_i2cp.IsMessageStatusSuccess(status) {
 		t.handleSuccess(info, status, deliveryTime)
-	} else if go_i2cp.IsMessageStatusFailure(status) {
+	} else if go_i2cp.IsMessageStatusFailure(status) || go_i2cp.IsMessageStatusRetriable(status) {
 		t.handleFailure(info, status, deliveryTime)
 	} else {
 		// Intermediate status (accepted, etc.)
@@ -143,38 +153,20 @@ func (t *messageStatusTracker) handleSuccess(info *pendingMessageInfo, status go
 		"status":       category,
 		"deliveryTime": deliveryTime,
 	}).Debug("message delivered successfully")
-
-	// Notify the connection if it's a data packet
-	if info.isDataPkt && info.conn != nil {
-		info.conn.handleMessageDelivered(info.seqNum)
-	}
 }
 
 // handleFailure processes a failed delivery status.
 func (t *messageStatusTracker) handleFailure(info *pendingMessageInfo, status go_i2cp.SessionMessageStatus, deliveryTime time.Duration) {
 	atomic.AddUint64(&t.stats.TotalFailed, 1)
 
-	category := go_i2cp.GetMessageStatusCategory(status)
-	retriable := go_i2cp.IsMessageStatusRetriable(status)
-
 	log.WithFields(map[string]interface{}{
-		"nonce":      info.nonce,
-		"seq":        info.seqNum,
-		"status":     uint8(status),
-		"category":   category,
-		"retriable":  retriable,
-		"retryCount": info.retryCount,
-		"afterTime":  deliveryTime,
+		"nonce":     info.nonce,
+		"seq":       info.seqNum,
+		"status":    uint8(status),
+		"category":  go_i2cp.GetMessageStatusCategory(status),
+		"isDataPkt": info.isDataPkt,
+		"afterTime": deliveryTime,
 	}).Warn("message delivery failed")
-
-	// For retriable failures, trigger retransmission
-	if retriable && info.retryCount < info.maxRetries && info.isDataPkt && info.conn != nil {
-		atomic.AddUint64(&t.stats.TotalRetried, 1)
-		info.conn.handleMessageFailed(info.seqNum, true)
-	} else if info.isDataPkt && info.conn != nil {
-		// Non-retriable or max retries exceeded
-		info.conn.handleMessageFailed(info.seqNum, false)
-	}
 }
 
 // handleIntermediate processes intermediate status (accepted, etc.).
@@ -186,9 +178,6 @@ func (t *messageStatusTracker) handleIntermediate(info *pendingMessageInfo, stat
 		"seq":    info.seqNum,
 		"status": category,
 	}).Debug("message status update (intermediate)")
-
-	// Re-add to pending for final status
-	// Note: go-i2cp's PendingMessage tracking handles this internally
 }
 
 // GetStats returns a copy of the current message statistics.
@@ -231,11 +220,6 @@ func (t *messageStatusTracker) CleanupExpired(maxAge time.Duration) int {
 				"seq":   info.seqNum,
 				"age":   now.Sub(info.sentAt),
 			}).Warn("message expired without status")
-
-			// Treat as failure for data packets
-			if info.isDataPkt && info.conn != nil {
-				info.conn.handleMessageFailed(info.seqNum, false)
-			}
 		}
 	}
 
